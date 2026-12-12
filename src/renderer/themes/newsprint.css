@@ -1,0 +1,63 @@
+/* Markora Built-in Clean-Room Theme: Newsprint */
+:root {
+  --bg-color: #f3f2ee;
+  --side-bar-bg-color: #eae8e1;
+  --text-color: #1f0909;
+  --control-text-color: #444444;
+  --control-text-hover-color: #111111;
+  --item-hover-bg-color: #dfddd5;
+  --item-hover-text-color: #111111;
+  --active-file-bg-color: rgba(32, 43, 51, 0.63);
+  --active-file-text-color: #ffffff;
+  --active-file-border-color: #202b33;
+  --primary-color: #202b33;
+  --rawblock-edit-panel-bd: #e7e5de;
+  --window-border: 1px solid #d7d4ca;
+  --window-border-color: #d7d4ca;
+  --select-text-bg-color: rgba(32, 43, 51, 0.63);
+  --select-text-font-color: #ffffff;
+}
+
+#write {
+  font-family: Georgia, 'Times New Roman', 'Songti SC', 'Noto Serif SC', serif;
+  color: #1f0909;
+  max-width: 780px;
+  line-height: 1.75;
+}
+
+#write h1,
+#write h2,
+#write h3,
+#write h4 {
+  font-weight: 700;
+  color: #111111;
+}
+
+#write h1 {
+  font-size: 2.1em;
+  text-align: center;
+  border-bottom: 2px double #b9b6ab;
+  padding-bottom: 0.4em;
+}
+
+#write h2 {
+  font-size: 1.55em;
+  border-bottom: 1px solid #cac6b9;
+  padding-bottom: 0.2em;
+}
+
+#write a {
+  color: #1f0909;
+  text-decoration: underline;
+}
+
+#write blockquote {
+  font-style: italic;
+  border-left: 3px solid #999384;
+  color: #4e453f;
+}
+
+#write .md-fences {
+  background: #e9e7e0;
+  border-color: #d4d0c5;
+}

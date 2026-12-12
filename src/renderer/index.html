@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="supported-color-schemes" content="light dark" />
+    <title>Notelia</title>
+    <style id="theme_css"></style>
+    <style id="base_user_css"></style>
+    <style id="theme_user_css"></style>
+    <style id="dynamic_font_css"></style>
+    <script>
+      window.MathJax = {
+        options: {
+          enableMenu: false,
+          enableEnrichment: false,
+          enableSpeech: false,
+          enableBraille: false,
+          enableExplorer: false,
+          enableAssistiveMml: false,
+          menuOptions: {
+            settings: {
+              enrich: false,
+              speech: false,
+              braille: false,
+              collapsible: false,
+              assistiveMml: false
+            }
+          },
+          safeOptions: {
+            allow: { URLs: 'safe', classes: 'all', cssIDs: 'all', styles: 'all' },
+            safeProtocols: { http: true, https: true, file: false, javascript: false, data: false }
+          }
+        },
+        menu: {
+          settings: {
+            inTabOrder: false,
+            assistiveMml: true,
+            collapsible: false,
+            speech: false,
+            braille: false,
+            enrich: false
+          }
+        },
+        tex: {
+          inlineMath: [['$', '$']],
+          displayMath: [['$$', '$$']],
+          processEscapes: true,
+          tags: 'ams',
+          useLabelIds: true,
+          macros: {
+            R: '\\mathbb{R}',
+            N: '\\mathbb{N}',
+            Z: '\\mathbb{Z}',
+            Q: '\\mathbb{Q}',
+            C: '\\mathbb{C}',
+            H: '\\mathbb{H}',
+            bold: '\\mathbf',
+            infin: '\\infty',
+            rarr: '\\rightarrow',
+            larr: '\\leftarrow',
+            Rarr: '\\Rightarrow',
+            Larr: '\\Leftarrow',
+            harr: '\\leftrightarrow',
+            Harr: '\\Leftrightarrow',
+            sub: '\\subset',
+            sube: '\\subseteq',
+            supe: '\\supseteq',
+            exist: '\\exists',
+            isin: '\\in',
+            empty: '\\emptyset',
+            part: '\\partial',
+            plusmn: '\\pm',
+            sdot: '\\cdot',
+            lang: '\\langle',
+            rang: '\\rangle',
+            real: '\\Re',
+            image: '\\Im'
+          }
+        },
+        svg: {
+          fontCache: 'none'
+        },
+        startup: {
+          typeset: false
+        }
+      };
+    </script>
+  </head>
+  <body class="typora-node native-window">
+    <div id="root"></div>
+    <script type="module" src="./main.tsx"></script>
+  </body>
+</html>

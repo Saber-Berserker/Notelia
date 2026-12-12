@@ -1,0 +1,105 @@
+/* Markora Built-in Clean-Room Theme: Night */
+:root {
+  --bg-color: #363b40;
+  --side-bar-bg-color: #2e3033;
+  --text-color: #b8bfc6;
+  --select-text-bg-color: #4a89dc;
+  --select-text-font-color: #ffffff;
+  --item-hover-bg-color: #3e444d;
+  --item-hover-text-color: #ffffff;
+  --control-text-color: #b7b7b7;
+  --control-text-hover-color: #eeeeee;
+  --window-border: 1px solid #555555;
+  --window-border-color: #4f545c;
+  --active-file-bg-color: #22252a;
+  --active-file-border-color: #8d8df0;
+  --active-file-text-color: #ffffff;
+  --side-bar-menu-active-tint: #6dc1e7;
+  --primary-color: #6dc1e7;
+  --rawblock-edit-panel-bd: #2b2f34;
+  --search-select-bg-color: #428bca;
+}
+
+#write {
+  color: #b8bfc6;
+}
+
+#write h1,
+#write h2,
+#write h3,
+#write h4,
+#write h5,
+#write h6 {
+  color: #e2e8f0;
+  font-weight: 600;
+}
+
+#write h1 {
+  font-size: 2.1em;
+  border-bottom: 1px solid #4a5058;
+  padding-bottom: 0.3em;
+}
+
+#write h2 {
+  font-size: 1.6em;
+  border-bottom: 1px solid #4a5058;
+  padding-bottom: 0.22em;
+}
+
+#write a {
+  color: #a3d5fe;
+}
+
+#write code {
+  background: #272b30;
+  color: #e6edf3;
+}
+
+#write .md-fences {
+  background: #2b2f34;
+  border-color: #464c54;
+}
+
+#write blockquote {
+  border-left-color: #6dc1e7;
+  color: #9ba3ab;
+}
+
+#write th {
+  background: #2d3238;
+  color: #e2e8f0;
+}
+
+#write tr:nth-child(2n) {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+#write mark {
+  background: rgba(210, 153, 34, 0.32);
+  color: #fff3c4;
+  border-bottom-color: rgba(245, 189, 65, 0.55);
+}
+
+#write .md-alert-note { border-left-color: #58a6ff; background: rgba(56, 139, 253, 0.12); }
+#write .md-alert-note .md-alert-header { color: #58a6ff; }
+#write .md-alert-tip { border-left-color: #3fb950; background: rgba(63, 185, 80, 0.12); }
+#write .md-alert-tip .md-alert-header { color: #3fb950; }
+#write .md-alert-important { border-left-color: #a371f7; background: rgba(163, 113, 247, 0.12); }
+#write .md-alert-important .md-alert-header { color: #a371f7; }
+#write .md-alert-warning { border-left-color: #d29922; background: rgba(210, 153, 34, 0.14); }
+#write .md-alert-warning .md-alert-header { color: #e3b341; }
+#write .md-alert-caution { border-left-color: #f85149; background: rgba(248, 81, 73, 0.12); }
+#write .md-alert-caution .md-alert-header { color: #f85149; }
+
+#typora-source .cm-content {
+  caret-color: #f59e0b;
+}
+
+#typora-source .cm-cursor,
+#typora-source .cm-dropCursor {
+  border-left: 2.5px solid #f59e0b !important;
+}
+
+#typora-source .cm-activeLine {
+  background-color: rgba(245, 158, 11, 0.1);
+}

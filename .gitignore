@@ -1,0 +1,14 @@
+node_modules/
+out/
+release/
+dist/
+test-results/
+playwright-report/
+src/renderer/public/mathjax/
+*.log
+*.tsbuildinfo
+.npmrc
+
+# Local personal test notes
+测试笔记.md
+测试笔记.assets/
