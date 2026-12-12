@@ -1,0 +1,94 @@
+name: Build & Publish Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release-windows:
+    name: Build Windows x64 & Publish Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck & Unit Tests
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Package Windows x64 installer & portable zip
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+        run: npx electron-builder --win --x64 --publish never
+
+      - name: Prepare release metadata & notes
+        id: meta
+        shell: pwsh
+        run: |
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          $version = $pkg.version
+          $tag = "v$version"
+          $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+          $commitSubject = (git log -1 --pretty=%s).Trim()
+
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          $bt = [char]96
+          $lines = @(
+            "## Notelia $tag (Windows x64)"
+            ""
+            "- 最新提交：${bt}${shortSha}${bt} — $commitSubject"
+            ""
+            "### 下载说明"
+            "- **Windows 安装包（推荐）**：${bt}Notelia Setup ${version}.exe${bt}"
+            "- **免安装便携压缩包**：${bt}Notelia-${version}-win.zip${bt}"
+            ""
+            "> 修改 ${bt}package.json${bt} 中的 ${bt}version${bt} 后推送到 ${bt}main${bt} 会自动创建新版本 Release；版本号不变时将自动更新当前版本对应的安装包产物。"
+          )
+          $lines -join "`n" | Out-File -FilePath release-notes.md -Encoding utf8
+
+      - name: Update release tag to latest main commit
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f "${{ steps.meta.outputs.tag }}" "${{ github.sha }}"
+          git push -f origin "refs/tags/${{ steps.meta.outputs.tag }}"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Notelia ${{ steps.meta.outputs.tag }}
+          body_path: release-notes.md
+          generate_release_notes: true
+          make_latest: true
+          files: |
+            release/Notelia Setup *.exe
+            release/Notelia-*-win.zip
