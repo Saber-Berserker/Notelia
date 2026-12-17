@@ -89,7 +89,7 @@ export function buildApplicationMenu(ctx: MenuBuildContext): Menu {
         { label: t(loc, 'edit.copyAsPlainText'), click: send('edit:copy-plain') },
         { label: t(loc, 'edit.pasteAsPlain'), accelerator: acc('Paste as Plain Text'), click: send('edit:paste-plain') },
         { type: 'separator' },
-        { label: t(loc, 'edit.selectAll'), role: 'selectAll' },
+        { label: t(loc, 'edit.selectAll'), accelerator: acc('Select All') || 'CmdOrCtrl+A', click: send('edit:select-all') },
         { type: 'separator' },
         { label: t(loc, 'edit.find'), accelerator: acc('Find'), click: send('edit:find') },
         { label: t(loc, 'edit.findAndReplace'), accelerator: acc('Find and Replace'), click: send('edit:replace') },

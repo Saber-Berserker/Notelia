@@ -271,6 +271,7 @@ export interface MountCodeMirrorBlockOptions {
   onEscape: (unit: 'line' | 'char', dir: -1 | 1) => boolean
   onExitAfter: () => boolean
   onDeleteIfEmpty: () => boolean
+  onSelectAllDocument: () => boolean
 }
 
 export function mountCodeMirrorBlock(opts: MountCodeMirrorBlockOptions): MountedCodeMirrorBlock {
@@ -282,6 +283,7 @@ export function mountCodeMirrorBlock(opts: MountCodeMirrorBlockOptions): Mounted
   let updating = false
   let destroyed = false
   let langLoadSeq = 0
+  let currentSettings = opts.settings
 
   const view = new CMView({
     parent: opts.parent,
@@ -296,8 +298,36 @@ export function mountCodeMirrorBlock(opts: MountCodeMirrorBlockOptions): Mounted
         themeCompartment.of(
           opts.isDark ? oneDark : [githubLightCodeTheme, syntaxHighlighting(githubLightHighlightStyle)]
         ),
+        CMView.domEventHandlers({
+          copy(evt, cmView) {
+            if (cmView.state.selection.main.empty && !currentSettings.lineWiseCopyCut) {
+              evt.preventDefault()
+              return true
+            }
+            return false
+          },
+          cut(evt, cmView) {
+            if (cmView.state.selection.main.empty && !currentSettings.lineWiseCopyCut) {
+              evt.preventDefault()
+              return true
+            }
+            return false
+          }
+        }),
         cmKeymap.of([
           { key: 'Mod-/', run: toggleCodeBlockComment },
+          {
+            key: 'Mod-a',
+            run: () => {
+              const sel = view.state.selection.main
+              const len = view.state.doc.length
+              if (len === 0 || (sel.from === 0 && sel.to === len)) {
+                return opts.onSelectAllDocument()
+              }
+              view.dispatch({ selection: { anchor: 0, head: len } })
+              return true
+            }
+          },
           {
             key: 'ArrowUp',
             run: () => {
@@ -382,6 +412,7 @@ export function mountCodeMirrorBlock(opts: MountCodeMirrorBlockOptions): Mounted
         )
       ]
       if (settings) {
+        currentSettings = settings
         effects.push(lineNumCompartment.reconfigure(settings.showLineNumbersForFence ? lineNumbers() : []))
         effects.push(wrapCompartment.reconfigure(settings.noLineWrapping ? [] : CMView.lineWrapping))
       }

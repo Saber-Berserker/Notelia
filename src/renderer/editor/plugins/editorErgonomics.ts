@@ -1,0 +1,498 @@
+import { Slice, type MarkType } from 'prosemirror-model'
+import { Plugin, TextSelection, type Command, type EditorState, type Transaction } from 'prosemirror-state'
+import type { EditorView } from 'prosemirror-view'
+import type { AppSettings } from '@shared/types'
+import { markoraSchema } from '../schema'
+import { parseMarkdownToDoc, type MarkdownParseOptions } from '../markdown/parser'
+import { INLINE_MARK_EXIT_META } from './cursorRevealPlugin'
+
+/**
+ * H1 (Typora habit): Pressing Backspace at offset 0 of a heading downgrades it to a normal
+ * paragraph first (removing `#`), instead of immediately merging its text into the previous block.
+ */
+export function handleHeadingStartBackspaceCommand(
+  state: EditorState,
+  dispatch?: (tr: Transaction) => void
+): boolean {
+  const { selection } = state
+  if (!selection.empty) return false
+  const { $from } = selection
+  if ($from.parentOffset !== 0) return false
+  if ($from.parent.type !== markoraSchema.nodes.heading) return false
+
+  if (!dispatch) return true
+  const from = $from.before()
+  const to = $from.after()
+  const tr = state.tr.setBlockType(from, to, markoraSchema.nodes.paragraph)
+  tr.setSelection(TextSelection.create(tr.doc, from + 1))
+  dispatch(tr.scrollIntoView())
+  return true
+}
+
+/**
+ * H2 (Typora habit): Detects whether pasted plain text contains Markdown syntax that should be
+ * parsed and rendered into rich WYSIWYG nodes (when pasted via standard Ctrl+V outside code blocks).
+ */
+export function looksLikeMarkdownText(raw: string): boolean {
+  const text = (raw || '').replace(/\r\n/g, '\n')
+  if (!text.trim()) return false
+
+  // Block-level Markdown cues
+  if (/^#{1,6}\s+\S/m.test(text)) return true
+  if (/^(`{3,}|~{3,})/m.test(text)) return true
+  if (/^>\s+\S/m.test(text)) return true
+  if (/^\s*[-*+]\s+\[[ xX]\]\s+\S/m.test(text)) return true
+  if (/^\s*[-*+]\s+\S/m.test(text)) return true
+  if (/^\s*\d+\.\s+\S/m.test(text)) return true
+  if (/^\|.+\|\s*\n\|[\s:|-]+\|/m.test(text)) return true
+  if (/^\s*(?:---+|\*\*\*+|___+)\s*$/m.test(text)) return true
+  if (/^\s*\$\$\s*$/m.test(text)) return true
+
+  // Inline Markdown cues
+  if (/\*\*[^*\n]+\*\*/.test(text)) return true
+  if (/(?<!\*)\*[^*\s\n](?:[^*\n]*[^*\s\n])?\*(?!\*)/.test(text)) return true
+  if (/`[^`\n]+`/.test(text)) return true
+  if (/~~[^~\n]+~~/.test(text)) return true
+  if (/==[^=\n]+==/.test(text)) return true
+  if (/!?\[[^\]]+\]\([^)\s]+\)/.test(text)) return true
+
+  return false
+}
+
+/**
+ * Parses Markdown plain text and inserts it cleanly into the ProseMirror document
+ * (inline when it parses to a single paragraph, or as block nodes when multi-block/non-paragraph).
+ */
+export function pasteMarkdownPlainText(
+  view: EditorView,
+  plainText: string,
+  parseOpts: MarkdownParseOptions
+): boolean {
+  const { state } = view
+  const { $from } = state.selection
+  if ($from.parent.type.spec.code) return false
+  if (!looksLikeMarkdownText(plainText)) return false
+
+  const parsed = parseMarkdownToDoc(plainText, parseOpts)
+  if (parsed.childCount === 0) return false
+
+  // Single-paragraph inline Markdown (e.g. `**bold** and \`code\``) -> insert inline smoothly
+  if (parsed.childCount === 1 && parsed.firstChild?.type === markoraSchema.nodes.paragraph) {
+    const inlineSlice = new Slice(parsed.firstChild.content, 0, 0)
+    const tr = state.tr.replaceSelection(inlineSlice).scrollIntoView()
+    view.dispatch(tr)
+    return true
+  }
+
+  // Multi-block or block-level Markdown (headings, lists, code blocks, tables, alerts, etc.)
+  if (
+    state.selection.empty &&
+    $from.depth === 1 &&
+    $from.parent.type === markoraSchema.nodes.paragraph &&
+    $from.parent.content.size === 0
+  ) {
+    const paraFrom = $from.before()
+    const paraTo = $from.after()
+    const tr = state.tr.replaceWith(paraFrom, paraTo, parsed.content).scrollIntoView()
+    view.dispatch(tr)
+    return true
+  }
+
+  const blockSlice = new Slice(parsed.content, 0, 0)
+  const tr = state.tr.replaceSelection(blockSlice).scrollIntoView()
+  view.dispatch(tr)
+  return true
+}
+
+const BRACKET_PAIRS: Record<string, string> = {
+  '(': ')',
+  '[': ']',
+  '{': '}',
+  '"': '"',
+  "'": "'"
+}
+
+const CLOSING_BRACKETS = new Set([')', ']', '}', '"', "'"])
+
+const WORD_CHAR_RE = /[\w\u00C0-\u024F\u0400-\u04FF]/
+const ALLOW_AFTER_RE = /^$|[\s)\]}"'.,;:!?，。；：！？）》】]/
+
+interface InlineDelimRule {
+  delim: string
+  markType: MarkType
+  allowSpaces?: boolean
+  enabled: (s: AppSettings) => boolean
+}
+
+function getInlineDelimRules(): InlineDelimRule[] {
+  return [
+    { delim: '`', markType: markoraSchema.marks.code, allowSpaces: true, enabled: () => true },
+    { delim: '**', markType: markoraSchema.marks.strong, allowSpaces: true, enabled: () => true },
+    { delim: '*', markType: markoraSchema.marks.em, allowSpaces: true, enabled: () => true },
+    { delim: '~~', markType: markoraSchema.marks.strike, allowSpaces: true, enabled: () => true },
+    { delim: '==', markType: markoraSchema.marks.highlight, allowSpaces: true, enabled: (s) => s.enableHighlight },
+    { delim: '~', markType: markoraSchema.marks.subscript, allowSpaces: false, enabled: (s) => s.enableSubscript }
+  ]
+}
+
+/**
+ * Attempts to convert a completed inline Markdown span ending at `from` when the user types
+ * the final closing delimiter character over an auto-paired closing delimiter.
+ */
+function tryConvertPairedInlineMark(
+  state: EditorState,
+  from: number,
+  typedChar: string,
+  settings: AppSettings
+): Transaction | null {
+  const $from = state.doc.resolve(from)
+  const parentStart = $from.start()
+  const beforeText = $from.parent.textBetween(0, $from.parentOffset, '\uFFFC', '\uFFFC')
+  const candidate = beforeText + typedChar
+
+  for (const rule of getInlineDelimRules()) {
+    if (!rule.enabled(settings)) continue
+    if (!rule.delim.endsWith(typedChar)) continue
+    if (!candidate.endsWith(rule.delim)) continue
+
+    const d = rule.delim
+    const dLen = d.length
+    const bodyEnd = candidate.length - dLen
+    // Find matching opening delimiter before bodyEnd
+    const openIdx = candidate.lastIndexOf(d, bodyEnd - 1)
+    if (openIdx < 0) continue
+
+    // Prevent single `*` matching inside `**...`
+    if (d === '*' && openIdx > 0 && candidate[openIdx - 1] === '*') continue
+    if (d === '~' && openIdx > 0 && candidate[openIdx - 1] === '~') continue
+
+    const inner = candidate.slice(openIdx + dLen, bodyEnd)
+    if (!inner) continue
+    if (inner.includes('\uFFFC')) continue
+    if (!rule.allowSpaces && /\s/.test(inner)) continue
+    if (d === '*' && inner.includes('*')) continue
+    if (d === '**' && inner.includes('*')) continue
+    if (d === '`' && inner.includes('`')) continue
+
+    const replaceFrom = parentStart + openIdx
+    const replaceTo = from + 1 // also consume the auto-inserted closing char right after `from`
+    const outerMarks = state.doc.resolve(replaceFrom).marks()
+    const appliedMarks = rule.markType.create().addToSet(outerMarks)
+    const tr = state.tr
+      .replaceWith(replaceFrom, replaceTo, markoraSchema.text(inner, appliedMarks))
+      .setStoredMarks(outerMarks)
+      .setMeta(INLINE_MARK_EXIT_META, true)
+    return tr
+  }
+  return null
+}
+
+/**
+ * H5 (Typora `handlePair` habit):
+ * - Auto-pairs ASCII brackets & quotes (`()`, `[]`, `{}`, `""`, `''`) when `autoPairBrackets` is ON.
+ * - Auto-pairs Markdown inline symbols (`` ` ``, `*`, `**`, `~~`, `==`, `~`) when `autoPairMarkdown` is ON,
+ *   while preserving ```bash / ~~~ fences, `* ` bullet lists, English contractions (`don't`), `a = b` spacing,
+ *   and seamless inline-mark conversion + clean cursor exit!
+ * - Surrounds non-empty selection when typing an opening pair character (`surroundPair`).
+ */
+export function createAutoPairPlugin(getSettings: () => AppSettings): Plugin {
+  return new Plugin({
+    props: {
+      handleTextInput(view, from, to, text) {
+        if (text.length !== 1) return false
+        const { state } = view
+        const $from = state.doc.resolve(from)
+        if ($from.parent.type.spec.code) return false
+
+        const s = getSettings()
+        const parentText = $from.parent.textBetween(0, $from.parent.content.size, '\uFFFC', '\uFFFC')
+        const rel = $from.parentOffset
+        const prevChar = rel > 0 ? parentText[rel - 1] : ''
+        const nextChar = rel < parentText.length ? parentText[rel] : ''
+
+        // 1. Surround non-empty selection (`surroundPair`)
+        if (from < to) {
+          let closeChar: string | null = null
+          if (s.autoPairBrackets && BRACKET_PAIRS[text]) {
+            closeChar = BRACKET_PAIRS[text]
+          } else if (s.autoPairMarkdown && (text === '`' || text === '*' || text === '~' || text === '=')) {
+            closeChar = text
+          }
+          if (closeChar) {
+            const tr = state.tr
+            tr.insertText(closeChar, to, to)
+            tr.insertText(text, from, from)
+            tr.setSelection(TextSelection.create(tr.doc, from + 1, to + 1))
+            view.dispatch(tr)
+            return true
+          }
+          return false
+        }
+
+        // Escape guard: `\*`, `\(`, etc. never auto-pair
+        if (prevChar === '\\') return false
+
+        // Special guard: typing Space inside empty `*|*` at the start of a paragraph converts to bullet list!
+        if (
+          text === ' ' &&
+          s.autoPairMarkdown &&
+          $from.parent.type === markoraSchema.nodes.paragraph &&
+          parentText === '**' &&
+          rel === 1
+        ) {
+          const paraFrom = $from.before()
+          const paraTo = $from.after()
+          const bullet = markoraSchema.nodes.bullet_list.create(null, [
+            markoraSchema.nodes.list_item.create(null, [markoraSchema.nodes.paragraph.create()])
+          ])
+          const tr = state.tr.replaceWith(paraFrom, paraTo, bullet)
+          tr.setSelection(TextSelection.create(tr.doc, paraFrom + 3))
+          view.dispatch(tr)
+          return true
+        }
+
+        // 2. Markdown inline auto-pairing & overtype/conversion (`autoPairMarkdown`)
+        if (s.autoPairMarkdown && (text === '`' || text === '*' || text === '~' || text === '=')) {
+          // 2a. Double-equals `==` -> `==|==` (single `=` never pairs so `x = 1` stays clean!)
+          if (text === '=') {
+            if (!s.enableHighlight) return false
+            if (nextChar === '=') {
+              // Completing `==text==` over auto-paired closing `=`?
+              const converted = tryConvertPairedInlineMark(state, from, '=', s)
+              if (converted) {
+                view.dispatch(converted)
+                return true
+              }
+              // Skip first `=` of `==text|==` -> `==text=|=`
+              view.dispatch(state.tr.setSelection(TextSelection.create(state.doc, from + 1)))
+              return true
+            }
+            // User typed 2nd `=` right after a single `=` (not preceded by `==`) -> `==|==`
+            if (prevChar === '=' && (rel < 2 || parentText[rel - 2] !== '=') && ALLOW_AFTER_RE.test(nextChar)) {
+              const tr = state.tr.insertText('===', from, from)
+              tr.setSelection(TextSelection.create(tr.doc, from + 1))
+              view.dispatch(tr)
+              return true
+            }
+            return false
+          }
+
+          // 2b. Backtick `` ` ``: supports `` `code` `` AND ```` ```lang ```` fences cleanly!
+          if (text === '`') {
+            if (nextChar === '`') {
+              // Empty `` `|` `` + `` ` `` -> skip to `` ``| `` (heading toward ``` code fence)
+              if (prevChar === '`') {
+                view.dispatch(state.tr.setSelection(TextSelection.create(state.doc, from + 1)))
+                return true
+              }
+              // Completed `` `abc` `` -> convert immediately to inline code mark & exit cleanly!
+              const converted = tryConvertPairedInlineMark(state, from, '`', s)
+              if (converted) {
+                view.dispatch(converted)
+                return true
+              }
+              view.dispatch(state.tr.setSelection(TextSelection.create(state.doc, from + 1)))
+              return true
+            }
+            // Do not auto-pair a 3rd backtick in ```` ``` ```` or right after a word char
+            if (prevChar === '`' || WORD_CHAR_RE.test(prevChar) || !ALLOW_AFTER_RE.test(nextChar)) {
+              return false
+            }
+            const tr = state.tr.insertText('``', from, from)
+            tr.setSelection(TextSelection.create(tr.doc, from + 1))
+            view.dispatch(tr)
+            return true
+          }
+
+          // 2c. Asterisk `*`: supports `*em*`, `**strong**`, and bullet lists
+          if (text === '*') {
+            if (nextChar === '*') {
+              // Check live inline conversion FIRST (e.g. closing 2nd `*` of `**bold*|*` or `*ital|*`)
+              const converted = tryConvertPairedInlineMark(state, from, '*', s)
+              if (converted) {
+                view.dispatch(converted)
+                return true
+              }
+              // Empty `*|*` + `*` -> expand to `**|**`
+              if (prevChar === '*' && (rel < 2 || parentText[rel - 2] !== '*')) {
+                const tr = state.tr.insertText('**', from, from)
+                tr.setSelection(TextSelection.create(tr.doc, from + 1))
+                view.dispatch(tr)
+                return true
+              }
+              // Skip 1st closing `*` of `**bold|**` -> `**bold*|*`
+              view.dispatch(state.tr.setSelection(TextSelection.create(state.doc, from + 1)))
+              return true
+            }
+            if (prevChar === '*' || WORD_CHAR_RE.test(prevChar) || !ALLOW_AFTER_RE.test(nextChar)) {
+              return false
+            }
+            const tr = state.tr.insertText('**', from, from)
+            tr.setSelection(TextSelection.create(tr.doc, from + 1))
+            view.dispatch(tr)
+            return true
+          }
+
+          // 2d. Tilde `~`: supports `~~strike~~`, `~sub~` (when enabled), AND `~~~` code fences!
+          if (text === '~') {
+            // Empty `~~|~~` + `~` at start of line -> convert to `~~~|` for tilde code fence!
+            if (parentText === '~~~~' && rel === 2) {
+              const tr = state.tr.replaceWith(from, from + 2, markoraSchema.text('~'))
+              tr.setSelection(TextSelection.create(tr.doc, from + 1))
+              view.dispatch(tr)
+              return true
+            }
+            if (nextChar === '~') {
+              // Check live inline conversion FIRST (e.g. closing 2nd `~` of `~~del~|~` or `~sub|~`)
+              const converted = tryConvertPairedInlineMark(state, from, '~', s)
+              if (converted) {
+                view.dispatch(converted)
+                return true
+              }
+              // Empty `~|~` + `~` -> expand to `~~|~~`
+              if (prevChar === '~' && (rel < 2 || parentText[rel - 2] !== '~')) {
+                const tr = state.tr.insertText('~~', from, from)
+                tr.setSelection(TextSelection.create(tr.doc, from + 1))
+                view.dispatch(tr)
+                return true
+              }
+              view.dispatch(state.tr.setSelection(TextSelection.create(state.doc, from + 1)))
+              return true
+            }
+            // If enableSubscript is OFF, auto-pair only on 2nd `~` (`~~` -> `~~|~~`)
+            if (!s.enableSubscript) {
+              if (prevChar === '~' && (rel < 2 || parentText[rel - 2] !== '~') && ALLOW_AFTER_RE.test(nextChar)) {
+                const tr = state.tr.insertText('~~~', from, from)
+                tr.setSelection(TextSelection.create(tr.doc, from + 1))
+                view.dispatch(tr)
+                return true
+              }
+              return false
+            }
+            if (prevChar === '~' || WORD_CHAR_RE.test(prevChar) || !ALLOW_AFTER_RE.test(nextChar)) {
+              return false
+            }
+            const tr = state.tr.insertText('~~', from, from)
+            tr.setSelection(TextSelection.create(tr.doc, from + 1))
+            view.dispatch(tr)
+            return true
+          }
+        }
+
+        // 3. Bracket & Quote auto-pairing (`autoPairBrackets`)
+        if (s.autoPairBrackets) {
+          // Skip over existing closing bracket/quote
+          if (CLOSING_BRACKETS.has(text) && nextChar === text) {
+            // If closing `)` completes a Markdown image `![alt](src)` or link `[text](url)`,
+            // convert immediately while consuming the auto-inserted closing `)` cleanly!
+            if (text === ')') {
+              const parentStart = $from.start()
+              const beforeText = $from.parent.textBetween(0, rel, '\uFFFC', '\uFFFC')
+              const candidate = beforeText + ')'
+              const imgMatch = /!\[([^\]]*)\]\(([^)\s]+)\)$/.exec(candidate)
+              if (imgMatch) {
+                const replaceFrom = parentStart + imgMatch.index
+                const replaceTo = from + 1
+                const tr = state.tr.replaceWith(
+                  replaceFrom,
+                  replaceTo,
+                  markoraSchema.nodes.image.create({
+                    alt: imgMatch[1] || '',
+                    src: imgMatch[2],
+                    syntax: 'markdown'
+                  })
+                )
+                view.dispatch(tr)
+                return true
+              }
+              const linkMatch = /(?<!!)\[([^\]]+)\]\(([^)\s]+)\)$/.exec(candidate)
+              if (linkMatch) {
+                const replaceFrom = parentStart + linkMatch.index
+                const replaceTo = from + 1
+                const outerMarks = state.doc.resolve(replaceFrom).marks()
+                const linkMark = markoraSchema.marks.link.create({ href: linkMatch[2] })
+                const tr = state.tr
+                  .replaceWith(replaceFrom, replaceTo, markoraSchema.text(linkMatch[1], linkMark.addToSet(outerMarks)))
+                  .setStoredMarks(outerMarks)
+                  .setMeta(INLINE_MARK_EXIT_META, true)
+                view.dispatch(tr)
+                return true
+              }
+            }
+            // For symmetric quotes `"` / `'`, only skip (do not re-pair)
+            view.dispatch(state.tr.setSelection(TextSelection.create(state.doc, from + 1)))
+            return true
+          }
+
+          const close = BRACKET_PAIRS[text]
+          if (close) {
+            // Never pair `'` or `"` right after a word char (e.g. `don't`, `it's`)
+            if ((text === "'" || text === '"') && WORD_CHAR_RE.test(prevChar)) {
+              return false
+            }
+            if (!ALLOW_AFTER_RE.test(nextChar)) {
+              return false
+            }
+            const tr = state.tr.insertText(`${text}${close}`, from, from)
+            tr.setSelection(TextSelection.create(tr.doc, from + 1))
+            view.dispatch(tr)
+            return true
+          }
+        }
+
+        return false
+      }
+    }
+  })
+}
+
+/**
+ * H5 pair-Backspace: When cursor sits directly inside an empty auto-pair
+ * (`(|)`, `[|]`, `{|}`, `"|"`, `'|'`, `` `|` ``, `*|*`, `~|~`, `**|**`, `~~|~~`, `==|==`),
+ * pressing Backspace removes both characters cleanly in one keystroke.
+ */
+export function createAutoPairBackspaceCommand(getSettings: () => AppSettings): Command {
+  return (state, dispatch) => {
+    const { selection } = state
+    if (!selection.empty) return false
+    const { $from } = selection
+    if ($from.parent.type.spec.code) return false
+
+    const s = getSettings()
+    if (!s.autoPairBrackets && !s.autoPairMarkdown) return false
+
+    const rel = $from.parentOffset
+    const parentText = $from.parent.textBetween(0, $from.parent.content.size, '\uFFFC', '\uFFFC')
+    if (rel === 0 || rel >= parentText.length) return false
+
+    const prev = parentText[rel - 1]
+    const next = parentText[rel]
+
+    // Double Markdown pair (`**|**`, `~~|~~`, `==|==`)
+    if (
+      s.autoPairMarkdown &&
+      rel >= 2 &&
+      rel + 1 < parentText.length &&
+      (prev === '*' || prev === '~' || prev === '=') &&
+      parentText[rel - 2] === prev &&
+      next === prev &&
+      parentText[rel + 1] === prev
+    ) {
+      if (!dispatch) return true
+      const tr = state.tr.delete(selection.from - 2, selection.from + 2)
+      dispatch(tr)
+      return true
+    }
+
+    const isBracketPair = s.autoPairBrackets && BRACKET_PAIRS[prev] === next
+    const isMdPair = s.autoPairMarkdown && (prev === '`' || prev === '*' || prev === '~') && prev === next
+
+    if (isBracketPair || isMdPair) {
+      if (!dispatch) return true
+      const tr = state.tr.delete(selection.from - 1, selection.from + 1)
+      dispatch(tr)
+      return true
+    }
+    return false
+  }
+}

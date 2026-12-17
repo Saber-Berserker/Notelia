@@ -34,7 +34,8 @@ export function mountSourceModeEditor(
   isDark: boolean,
   onChange: (nextText: string) => void,
   initialCursor?: SourceCursorPos,
-  initialViewportOffsetY?: number
+  initialViewportOffsetY?: number,
+  getLineWiseCopyCut: () => boolean = () => false
 ): SourceEditorHandle {
   const themeCompartment = new Compartment()
   let suppress = false
@@ -66,6 +67,22 @@ export function mountSourceModeEditor(
       syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
       EditorView.lineWrapping,
       themeCompartment.of(isDark ? oneDark : []),
+      EditorView.domEventHandlers({
+        copy(evt, cmView) {
+          if (cmView.state.selection.main.empty && !getLineWiseCopyCut()) {
+            evt.preventDefault()
+            return true
+          }
+          return false
+        },
+        cut(evt, cmView) {
+          if (cmView.state.selection.main.empty && !getLineWiseCopyCut()) {
+            evt.preventDefault()
+            return true
+          }
+          return false
+        }
+      }),
       keymap.of([...sourceModeBaseKeymap, ...historyKeymap, ...searchKeymap, indentWithTab]),
       EditorView.updateListener.of((update) => {
         if (update.docChanged && !suppress) {

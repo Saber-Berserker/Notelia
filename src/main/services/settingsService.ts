@@ -7,8 +7,9 @@ import type { AppSettings } from '@shared/types'
 
 /**
  * Pure one-time settings migration helper:
- * Upgrades legacy pre-v2 profiles (where enableTabs defaulted to false) to IDEA-style tabs ON
- * exactly once while respecting any subsequent user toggle in Preferences.
+ * - pre-v2 -> v2: upgrades legacy enableTabs: false default to IDEA-style tabs ON
+ * - pre-v3 -> v3: upgrades lineWiseCopyCut default to false (no-op on empty selection)
+ * Once on CURRENT_SETTINGS_SCHEMA_VERSION, respects all subsequent user toggles in Preferences.
  */
 export function migratePersistedSettings(
   saved: Partial<AppSettings>,
@@ -20,7 +21,8 @@ export function migratePersistedSettings(
   }
   const next: AppSettings = {
     ...merged,
-    enableTabs: true,
+    ...(prevVersion < 2 ? { enableTabs: true } : {}),
+    ...(prevVersion < 3 ? { lineWiseCopyCut: false } : {}),
     settingsSchemaVersion: CURRENT_SETTINGS_SCHEMA_VERSION
   }
   return { settings: next, migrated: true }

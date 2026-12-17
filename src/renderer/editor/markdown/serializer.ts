@@ -303,7 +303,7 @@ function serializeListItem(
   listIndent: string,
   indentUnit: string
 ): string {
-  const parts: string[] = []
+  const chunks: Array<{ text: string; isNestedList: boolean }> = []
   item.forEach((child, _off, idx) => {
     if (idx === 0) {
       const firstText = serializeBlock(child, opts, listIndent + indentUnit)
@@ -311,24 +311,31 @@ function serializeListItem(
         .split('\n')
         .map((line, lIdx) => (lIdx === 0 ? `${listIndent}${prefix}${line}` : `${listIndent}${' '.repeat(prefix.length)}${line}`))
         .join('\n')
-      parts.push(indentedFirst)
+      chunks.push({ text: indentedFirst, isNestedList: false })
     } else if (
       child.type.name === 'bullet_list' ||
       child.type.name === 'ordered_list' ||
       child.type.name === 'task_list'
     ) {
-      parts.push(serializeBlock(child, opts, listIndent + indentUnit))
+      chunks.push({ text: serializeBlock(child, opts, listIndent + indentUnit), isNestedList: true })
     } else {
       const nested = serializeBlock(child, opts, listIndent + indentUnit)
-      parts.push(
-        nested
-          .split('\n')
-          .map((l) => `${listIndent}${' '.repeat(prefix.length)}${l}`)
-          .join('\n')
-      )
+      const indented = nested
+        .split('\n')
+        .map((l) => (l ? `${listIndent}${' '.repeat(prefix.length)}${l}` : ''))
+        .join('\n')
+      chunks.push({ text: indented, isNestedList: false })
     }
   })
-  return parts.join('\n')
+
+  if (chunks.length === 0) return `${listIndent}${prefix}`
+  let out = chunks[0].text
+  for (let i = 1; i < chunks.length; i++) {
+    // Keep nested sublists tight with single newline; separate continuation paragraphs/blocks with a blank line
+    // so CommonMark round-trips multi-paragraph list items losslessly!
+    out += (chunks[i].isNestedList ? '\n' : '\n\n') + chunks[i].text
+  }
+  return out
 }
 
 function serializeBlocks(container: PMNode, opts: MarkdownSerializeOptions): string {

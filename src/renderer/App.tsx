@@ -1223,6 +1223,15 @@ export const App: React.FC = () => {
           setMegaMenuSection('about')
           setMegaMenuOpen(true)
           return
+        case 'edit:select-all': {
+          const active = document.activeElement as HTMLElement | null
+          if (active && (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement)) {
+            active.select()
+            return
+          }
+          editorRef.current?.execCommand('edit:select-all')
+          return
+        }
         case 'edit:find':
           setReplaceMode(false)
           setFindOpen(true)
@@ -1470,6 +1479,7 @@ export const App: React.FC = () => {
         { id: 'edit:undo', label: t(loc, 'undo') },
         { id: 'edit:redo', label: t(loc, 'redo') },
         { id: 's1', type: 'separator' },
+        { id: 'edit:select-all', label: t(loc, 'edit.selectAll') },
         { id: 'edit:copy-markdown', label: t(loc, 'edit.copyAsMarkdown') },
         { id: 'edit:copy-html', label: t(loc, 'edit.copyAsHtml') },
         { id: 'edit:copy-plain', label: t(loc, 'edit.copyAsPlainText') },

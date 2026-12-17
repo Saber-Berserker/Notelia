@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { EditorState, TextSelection } from 'prosemirror-state'
+import { AllSelection, EditorState, TextSelection } from 'prosemirror-state'
 import { DecorationSet } from 'prosemirror-view'
 import { DEFAULT_SETTINGS } from '@shared/defaults'
 import { markoraSchema } from '@renderer/editor/schema'
@@ -20,6 +20,26 @@ import {
   createAlertBlockBackspaceCommand,
   createMarkdownBlockEnterCommand
 } from '@renderer/editor/plugins/inputRules'
+import {
+  handleListBackspaceCommand,
+  handleListDeleteCommand,
+  handleListEnterCommand,
+  handleListFirstItemTabNoop
+} from '@renderer/editor/plugins/listEditingCommands'
+import {
+  createAutoPairBackspaceCommand,
+  createAutoPairPlugin,
+  handleHeadingStartBackspaceCommand,
+  looksLikeMarkdownText,
+  pasteMarkdownPlainText
+} from '@renderer/editor/plugins/editorErgonomics'
+import {
+  buildClipboardPayload,
+  buildCurrentBlockClipboardPayload,
+  deleteCurrentBlockForCut,
+  serializeSelectionToMarkdown,
+  sliceToPlainText
+} from '@renderer/editor/clipboardSerializer'
 import {
   loadCodeMirrorLanguage,
   matchCodeMirrorLanguageDescription,
@@ -809,5 +829,362 @@ describe('Round 7: IDEA Multi-Tab Defaults & Workspace Coverage Path Planning', 
     ])
     expect(listAncestorDirsBetween('D:\\', 'D:\\')).toEqual(['D:\\'])
     expect(listAncestorDirsBetween('C:\\alpha', 'D:\\beta')).toEqual([])
+  })
+
+  it('merges a non-list paragraph directly onto the end of a preceding list item on Backspace and Delete (never creates a new list item)', () => {
+    const md = '- item 1\n- item 2\n\nnext line'
+    let state = EditorState.create({ doc: parseMarkdownToDoc(md) })
+
+    // 1. Place cursor at offset 0 of `next line` (paragraph directly after bullet_list) and press Backspace
+    const listSize = state.doc.child(0).nodeSize
+    const nextParaStart = listSize + 1
+    state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, nextParaStart)))
+    let handled = handleListBackspaceCommand(state, (tr) => {
+      state = state.apply(tr)
+    })
+    expect(handled).toBe(true)
+    expect(state.doc.childCount).toBe(1)
+    expect(state.doc.child(0).type.name).toBe('bullet_list')
+    expect(state.doc.child(0).childCount).toBe(2) // Still ONLY 2 list items!
+    expect(state.doc.child(0).child(1).textContent).toBe('item 2next line')
+
+    // 2. Now test Delete at the very end of the last item of an ordered list followed by a plain paragraph
+    let delState = EditorState.create({ doc: parseMarkdownToDoc('1. first\n2. second\n\ntail text') })
+    const olNode = delState.doc.child(0)
+    // End of `second`: inside ol(1) + item1 + item2(1) + p(1) + "second".length
+    const secondEndPos = 1 + olNode.child(0).nodeSize + 1 + 1 + 'second'.length
+    delState = delState.apply(delState.tr.setSelection(TextSelection.create(delState.doc, secondEndPos)))
+    handled = handleListDeleteCommand(delState, (tr) => {
+      delState = delState.apply(tr)
+    })
+    expect(handled).toBe(true)
+    expect(delState.doc.childCount).toBe(1)
+    expect(delState.doc.child(0).childCount).toBe(2) // Still ONLY 2 list items!
+    expect(delState.doc.child(0).child(1).textContent).toBe('secondtail text')
+  })
+
+  it('lifts a non-empty list item up one level on Enter at offset 0 when preceding sibling item is empty (keeps empty item above, stops infinite empty bullets)', () => {
+    // Case 1: Top-level bullet list
+    let state = EditorState.create({ doc: parseMarkdownToDoc('- one\n- two') })
+    const ul = state.doc.child(0)
+    const twoStart = 1 + ul.child(0).nodeSize + 1 + 1 // start of "two"
+    state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, twoStart)))
+
+    // 1st Enter at offset 0 of "two" (prev item "one" is non-empty) -> creates 1 empty item above
+    let ok = handleListEnterCommand(state, (tr) => {
+      state = state.apply(tr)
+    })
+    expect(ok).toBe(true)
+    expect(state.doc.child(0).childCount).toBe(3)
+    expect(state.doc.child(0).child(1).textContent).toBe('')
+    expect(state.doc.child(0).child(2).textContent).toBe('two')
+
+    // 2nd Enter at offset 0 of "two" (prev item IS empty!) -> keeps empty item above & lifts "two" to normal paragraph!
+    ok = handleListEnterCommand(state, (tr) => {
+      state = state.apply(tr)
+    })
+    expect(ok).toBe(true)
+    expect(state.doc.childCount).toBe(2)
+    expect(state.doc.child(0).type.name).toBe('bullet_list')
+    expect(state.doc.child(0).childCount).toBe(2) // "one" + preserved empty item
+    expect(state.doc.child(0).child(1).textContent).toBe('')
+    expect(state.doc.child(1).type.name).toBe('paragraph')
+    expect(state.doc.child(1).textContent).toBe('two')
+
+    // Case 2: Nested ordered list -> lifts into parent ordered list item!
+    let nested = EditorState.create({ doc: parseMarkdownToDoc('1. outer\n   1. sub1\n   2. sub2') })
+    // Locate offset 0 of "sub2"
+    let sub2Pos = -1
+    nested.doc.descendants((node, pos) => {
+      if (node.type.name === 'paragraph' && node.textContent === 'sub2') {
+        sub2Pos = pos + 1
+        return false
+      }
+      return true
+    })
+    expect(sub2Pos).toBeGreaterThan(0)
+    nested = nested.apply(nested.tr.setSelection(TextSelection.create(nested.doc, sub2Pos)))
+
+    // 1st Enter -> empty nested item above "sub2"
+    expect(
+      handleListEnterCommand(nested, (tr) => {
+        nested = nested.apply(tr)
+      })
+    ).toBe(true)
+    // 2nd Enter -> keeps empty nested item & promotes "sub2" up to outer ordered_list item #2!
+    expect(
+      handleListEnterCommand(nested, (tr) => {
+        nested = nested.apply(tr)
+      })
+    ).toBe(true)
+    expect(nested.doc.childCount).toBe(1)
+    expect(nested.doc.child(0).type.name).toBe('ordered_list')
+    expect(nested.doc.child(0).childCount).toBe(2) // outer + promoted sub2!
+    expect(nested.doc.child(0).child(1).firstChild?.textContent).toBe('sub2')
+  })
+
+  it('implements 2-step list Backspace (list item -> indented continuation paragraph -> normal paragraph -> inline merge) and lossless Markdown serialization', () => {
+    let state = EditorState.create({ doc: parseMarkdownToDoc('- alpha\n- beta\n- gamma') })
+    const betaPos = 1 + state.doc.child(0).child(0).nodeSize + 1 + 1
+    state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, betaPos)))
+
+    // Step 1: Backspace #1 at offset 0 of `- beta` -> removes bullet, becomes indented 2nd paragraph inside `alpha`'s list_item!
+    expect(
+      handleListBackspaceCommand(state, (tr) => {
+        state = state.apply(tr)
+      })
+    ).toBe(true)
+    expect(state.doc.child(0).childCount).toBe(2) // alpha(with beta continuation) + gamma
+    expect(state.doc.child(0).child(0).childCount).toBe(2)
+    expect(state.doc.child(0).child(0).child(0).textContent).toBe('alpha')
+    expect(state.doc.child(0).child(0).child(1).textContent).toBe('beta')
+    // Verify loose-list Markdown round-trip preserves the indented continuation paragraph!
+    const serialized = serializeDocToMarkdown(state.doc)
+    expect(serialized).toContain('- alpha\n\n  beta')
+    const reparsed = parseMarkdownToDoc(serialized)
+    expect(reparsed.child(0).child(0).childCount).toBe(2)
+    expect(reparsed.child(0).child(0).child(1).textContent).toBe('beta')
+
+    // Step 2: Backspace #2 at offset 0 of indented `beta` -> lifts to normal flush-left paragraph between lists (does NOT jump onto `alpha`!)
+    expect(
+      handleListBackspaceCommand(state, (tr) => {
+        state = state.apply(tr)
+      })
+    ).toBe(true)
+    expect(state.doc.childCount).toBe(3) // bullet_list(alpha), paragraph(beta), bullet_list(gamma)
+    expect(state.doc.child(0).type.name).toBe('bullet_list')
+    expect(state.doc.child(1).type.name).toBe('paragraph')
+    expect(state.doc.child(1).textContent).toBe('beta')
+    expect(state.doc.child(2).type.name).toBe('bullet_list')
+    expect(state.doc.child(2).child(0).textContent).toBe('gamma')
+
+    // Step 3: Backspace #3 at offset 0 of flush-left `beta` -> merges inline onto end of `alpha`!
+    expect(
+      handleListBackspaceCommand(state, (tr) => {
+        state = state.apply(tr)
+      })
+    ).toBe(true)
+    expect(state.doc.child(0).child(0).textContent).toBe('alphabeta')
+
+    // Top-level list 1st item Backspace -> directly becomes normal paragraph
+    let firstState = EditorState.create({ doc: parseMarkdownToDoc('- only first\n- second') })
+    firstState = firstState.apply(firstState.tr.setSelection(TextSelection.create(firstState.doc, 3)))
+    expect(
+      handleListBackspaceCommand(firstState, (tr) => {
+        firstState = firstState.apply(tr)
+      })
+    ).toBe(true)
+    expect(firstState.doc.child(0).type.name).toBe('paragraph')
+    expect(firstState.doc.child(0).textContent).toBe('only first')
+    expect(firstState.doc.child(1).type.name).toBe('bullet_list')
+  })
+
+  it('serializes full-document and partial selections cleanly across fenced code blocks without line numbers', () => {
+    const md = '# Title\n\nIntro **bold** text\n\n```bash\necho "line one"\necho "line two"\n```\n\nFooter line'
+    const doc = parseMarkdownToDoc(md)
+    const allState = EditorState.create({ doc, selection: new AllSelection(doc) })
+
+    const plainPayload = buildClipboardPayload(allState, { copyMarkdownByDefault: false })
+    expect(plainPayload.text).toContain('Title')
+    expect(plainPayload.text).toContain('Intro bold text')
+    expect(plainPayload.text).toContain('echo "line one"\necho "line two"')
+    expect(plainPayload.text).toContain('Footer line')
+    expect(plainPayload.text).not.toContain('Copy')
+
+    const mdPayload = buildClipboardPayload(allState, { copyMarkdownByDefault: true })
+    expect(mdPayload.text).toContain('# Title')
+    expect(mdPayload.text).toContain('Intro **bold** text')
+    expect(mdPayload.text).toContain('```bash\necho "line one"\necho "line two"\n```')
+    expect(mdPayload.text).toContain('Footer line')
+    expect(serializeSelectionToMarkdown(allState)).toBe(mdPayload.text)
+    expect(sliceToPlainText(allState.selection.content())).toContain('echo "line one"')
+  })
+})
+
+describe('Round 15 Writing Habits Ergonomics (H1–H6)', () => {
+  it('H1: downgrades heading at offset 0 to normal paragraph on Backspace instead of merging upward', () => {
+    let state = EditorState.create({ doc: parseMarkdownToDoc('# Heading One\n\n## Heading Two') })
+    const h2Start = state.doc.child(0).nodeSize + 1
+    state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, h2Start)))
+
+    expect(
+      handleHeadingStartBackspaceCommand(state, (tr) => {
+        state = state.apply(tr)
+      })
+    ).toBe(true)
+    expect(state.doc.childCount).toBe(2)
+    expect(state.doc.child(0).type.name).toBe('heading')
+    expect(state.doc.child(1).type.name).toBe('paragraph')
+    expect(state.doc.child(1).textContent).toBe('Heading Two')
+    expect(state.selection.from).toBe(h2Start)
+
+    // Subsequent call on plain paragraph returns false so normal Backspace can proceed
+    expect(handleHeadingStartBackspaceCommand(state)).toBe(false)
+  })
+
+  it('H2: detects Markdown plain text accurately and parses it into WYSIWYG nodes on paste', () => {
+    expect(looksLikeMarkdownText('### Sub Heading\n\n- Bullet item')).toBe(true)
+    expect(looksLikeMarkdownText('Hello **bold** and `code`')).toBe(true)
+    expect(looksLikeMarkdownText('Plain everyday sentence without syntax.')).toBe(false)
+
+    // Block-level Markdown pasted into empty paragraph replaces it cleanly
+    let state = EditorState.create({
+      doc: markoraSchema.nodes.doc.create(null, [markoraSchema.nodes.paragraph.create()])
+    })
+    const fakeView = {
+      get state() {
+        return state
+      },
+      dispatch(tr: any) {
+        state = state.apply(tr)
+      }
+    } as any
+
+    expect(pasteMarkdownPlainText(fakeView, '### Pasted Heading\n\n- Item A\n- Item B', {})).toBe(true)
+    expect(state.doc.child(0).type.name).toBe('heading')
+    expect(state.doc.child(0).attrs.level).toBe(3)
+    expect(state.doc.child(0).textContent).toBe('Pasted Heading')
+    expect(state.doc.child(1).type.name).toBe('bullet_list')
+    expect(state.doc.child(1).childCount).toBe(2)
+
+    // Inline Markdown pasted inside existing paragraph inserts inline marks cleanly
+    let inlineState = EditorState.create({
+      doc: markoraSchema.nodes.doc.create(null, [
+        markoraSchema.nodes.paragraph.create(null, [markoraSchema.text('Prefix ')])
+      ])
+    })
+    inlineState = inlineState.apply(inlineState.tr.setSelection(TextSelection.create(inlineState.doc, 8)))
+    const inlineView = {
+      get state() {
+        return inlineState
+      },
+      dispatch(tr: any) {
+        inlineState = inlineState.apply(tr)
+      }
+    } as any
+    expect(pasteMarkdownPlainText(inlineView, '**strong** word', {})).toBe(true)
+    expect(inlineState.doc.childCount).toBe(1)
+    expect(inlineState.doc.child(0).textContent).toBe('Prefix strong word')
+  })
+
+  it('H3: treats Tab at offset 0 of a list item that cannot sink further as a clean no-op, while allowing mid-line Tab', () => {
+    let state = EditorState.create({ doc: parseMarkdownToDoc('- first item\n- second item') })
+    // Offset 0 of 1st list item (pos 3) -> returns true (no-op, prevents leading spaces!)
+    state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, 3)))
+    expect(handleListFirstItemTabNoop(state)).toBe(true)
+
+    // Mid-line inside 1st list item (pos 5) -> returns false (allows inserting spaces!)
+    state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, 5)))
+    expect(handleListFirstItemTabNoop(state)).toBe(false)
+  })
+
+  it('H4: defaults lineWiseCopyCut to false (No-op) and supports opt-in whole-block copy/cut', () => {
+    expect(DEFAULT_SETTINGS.lineWiseCopyCut).toBe(false)
+
+    let state = EditorState.create({ doc: parseMarkdownToDoc('# Title\n\nSecond paragraph') })
+    state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, 3))) // cursor inside `# Title`
+
+    const plainBlock = buildCurrentBlockClipboardPayload(state, { copyMarkdownByDefault: false })
+    expect(plainBlock?.text).toBe('Title')
+    const mdBlock = buildCurrentBlockClipboardPayload(state, { copyMarkdownByDefault: true })
+    expect(mdBlock?.text).toBe('# Title')
+
+    expect(
+      deleteCurrentBlockForCut(state, (tr) => {
+        state = state.apply(tr)
+      })
+    ).toBe(true)
+    expect(state.doc.childCount).toBe(1)
+    expect(state.doc.child(0).textContent).toBe('Second paragraph')
+  })
+
+  it('H5: auto-pairs brackets/quotes & inline Markdown, supports overtype/conversion/pair-Backspace, and skips contractions & x = 1', () => {
+    const plugin = createAutoPairPlugin(() => DEFAULT_SETTINGS)
+    const pairBs = createAutoPairBackspaceCommand(() => DEFAULT_SETTINGS)
+
+    let state = EditorState.create({
+      doc: markoraSchema.nodes.doc.create(null, [markoraSchema.nodes.paragraph.create()]),
+      plugins: [plugin]
+    })
+    const fakeView = {
+      get state() {
+        return state
+      },
+      dispatch(tr: any) {
+        state = state.apply(tr)
+      }
+    } as any
+
+    const typeChar = (ch: string): void => {
+      const { from, to } = state.selection
+      const handled = plugin.props.handleTextInput?.call(plugin, fakeView, from, to, ch, () =>
+        state.tr.insertText(ch, from, to)
+      )
+      if (!handled) {
+        state = state.apply(state.tr.insertText(ch, from, to))
+      }
+    }
+    const typeStr = (str: string): void => {
+      for (const ch of str) typeChar(ch)
+    }
+
+    // 1. Brackets auto-pair + skip closing `)`
+    typeStr('(hi)')
+    expect(state.doc.firstChild?.textContent).toBe('(hi)')
+
+    // 2. Pair Backspace removes empty `(|)` in one stroke
+    typeChar('(')
+    expect(state.doc.firstChild?.textContent).toBe('(hi)()')
+    expect(
+      pairBs(state, (tr) => {
+        state = state.apply(tr)
+      })
+    ).toBe(true)
+    expect(state.doc.firstChild?.textContent).toBe('(hi)')
+
+    // 3. Contraction `don't` does NOT auto-pair apostrophe; `x = 1` does NOT auto-pair single `=`
+    typeStr(" don't x = 1 ")
+    expect(state.doc.firstChild?.textContent).toBe("(hi) don't x = 1 ")
+
+    // 4. Inline Markdown auto-pair + live conversion (`code`, **bold**, *ital*, ~~del~~, ==hi==, [link](url))
+    typeStr('`abc` **bold** *ital* ~~del~~ ==hi== [doc](https://example.com)')
+    const p = state.doc.firstChild!
+    expect(p.textContent).toBe("(hi) don't x = 1 abc bold ital del hi doc")
+    const marksFound: string[] = []
+    p.forEach((child) => {
+      for (const m of child.marks) marksFound.push(`${m.type.name}:${child.text}`)
+    })
+    expect(marksFound).toContain('code:abc')
+    expect(marksFound).toContain('strong:bold')
+    expect(marksFound).toContain('em:ital')
+    expect(marksFound).toContain('strike:del')
+    expect(marksFound).toContain('highlight:hi')
+    expect(marksFound).toContain('link:doc')
+  })
+
+  it('H6: Backspace at offset 0 of a task_item removes the checkbox first (becoming a plain bullet item), then lifts on Backspace #2', () => {
+    let state = EditorState.create({ doc: parseMarkdownToDoc('- [ ] buy milk\n- [x] write tests') })
+    // Cursor at offset 0 of 1st task item (`buy milk`, pos 3)
+    state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, 3)))
+
+    // Backspace #1 -> removes checkbox, becomes plain bullet list item (`• buy milk`), second task remains task_list
+    expect(
+      handleListBackspaceCommand(state, (tr) => {
+        state = state.apply(tr)
+      })
+    ).toBe(true)
+    expect(state.doc.child(0).type.name).toBe('bullet_list')
+    expect(state.doc.child(0).firstChild?.type.name).toBe('list_item')
+    expect(state.doc.child(0).firstChild?.textContent).toBe('buy milk')
+    expect(state.doc.child(1).type.name).toBe('task_list')
+
+    // Backspace #2 -> lifts top-level plain bullet item to normal paragraph
+    expect(
+      handleListBackspaceCommand(state, (tr) => {
+        state = state.apply(tr)
+      })
+    ).toBe(true)
+    expect(state.doc.child(0).type.name).toBe('paragraph')
+    expect(state.doc.child(0).textContent).toBe('buy milk')
   })
 })

@@ -264,7 +264,7 @@ export const DEFAULT_KEY_BINDINGS: Record<string, string> = {
   'Actual Size': 'Ctrl+Shift+0'
 }
 
-export const CURRENT_SETTINGS_SCHEMA_VERSION = 2
+export const CURRENT_SETTINGS_SCHEMA_VERSION = 3
 
 export const DEFAULT_SETTINGS: AppSettings = {
   settingsSchemaVersion: CURRENT_SETTINGS_SCHEMA_VERSION,
@@ -334,7 +334,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   indentByTab: false,
   autoPairBrackets: true,
   autoPairMarkdown: true,
-  lineWiseCopyCut: true,
+  lineWiseCopyCut: false,
   copyMarkdownByDefault: false,
   expandSimpleBlock: false,
   scrollWithCursor: true,

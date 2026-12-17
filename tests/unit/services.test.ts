@@ -118,21 +118,36 @@ describe('Main-process Services & Shared Contracts (OBL-02, OBL-03, OBL-10, OBL-
     expect(t('en-US', 'pref.title')).toBe('Preferences')
   })
 
-  it('migrates legacy pre-v2 settings.json (enableTabs: false -> true) once while respecting explicit v2 opt-out', () => {
-    const legacySaved = { enableTabs: false, theme: 'night' }
+  it('migrates legacy pre-v2 & v2 settings.json once while respecting explicit v3 user overrides', () => {
+    const legacySaved = { enableTabs: false, lineWiseCopyCut: true, theme: 'night' }
     const legacyMerged = { ...DEFAULT_SETTINGS, ...legacySaved }
     const migrated = migratePersistedSettings(legacySaved, legacyMerged)
     expect(migrated.migrated).toBe(true)
     expect(migrated.settings.enableTabs).toBe(true)
+    expect(migrated.settings.lineWiseCopyCut).toBe(false)
     expect(migrated.settings.settingsSchemaVersion).toBe(CURRENT_SETTINGS_SCHEMA_VERSION)
     expect(migrated.settings.theme).toBe('night')
 
-    // Once on v2, if user explicitly turns enableTabs back off, never overwrite it!
-    const v2OptOut = { settingsSchemaVersion: CURRENT_SETTINGS_SCHEMA_VERSION, enableTabs: false }
-    const v2Merged = { ...DEFAULT_SETTINGS, ...v2OptOut }
-    const kept = migratePersistedSettings(v2OptOut, v2Merged)
+    // v2 -> v3 migration defaults lineWiseCopyCut to false (No-op) without touching v2 enableTabs opt-out
+    const v2Saved = { settingsSchemaVersion: 2, enableTabs: false, lineWiseCopyCut: true }
+    const v2Merged = { ...DEFAULT_SETTINGS, ...v2Saved }
+    const v2Migrated = migratePersistedSettings(v2Saved, v2Merged)
+    expect(v2Migrated.migrated).toBe(true)
+    expect(v2Migrated.settings.enableTabs).toBe(false)
+    expect(v2Migrated.settings.lineWiseCopyCut).toBe(false)
+    expect(v2Migrated.settings.settingsSchemaVersion).toBe(CURRENT_SETTINGS_SCHEMA_VERSION)
+
+    // Once on v3, explicit user overrides (enableTabs: false, lineWiseCopyCut: true) are strictly preserved!
+    const v3Custom = {
+      settingsSchemaVersion: CURRENT_SETTINGS_SCHEMA_VERSION,
+      enableTabs: false,
+      lineWiseCopyCut: true
+    }
+    const v3Merged = { ...DEFAULT_SETTINGS, ...v3Custom }
+    const kept = migratePersistedSettings(v3Custom, v3Merged)
     expect(kept.migrated).toBe(false)
     expect(kept.settings.enableTabs).toBe(false)
+    expect(kept.settings.lineWiseCopyCut).toBe(true)
   })
 
   it('lists 1-level directory children lazily in Project (readable docs & images only) and Directory (all files) modes', async () => {

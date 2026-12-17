@@ -1,6 +1,6 @@
 import { EditorView as PMView, type NodeView } from 'prosemirror-view'
 import type { Node as PMNode } from 'prosemirror-model'
-import { Selection, TextSelection } from 'prosemirror-state'
+import { AllSelection, Selection, TextSelection } from 'prosemirror-state'
 import type { AppSettings } from '@shared/types'
 import type { MountedCodeMirrorBlock } from './codeBlockCmRuntime'
 
@@ -50,6 +50,18 @@ export function getFocusedCodeBlockCursorViewportTop(): number | null {
     if (top !== null) return top
   }
   return null
+}
+
+/**
+ * Handles 2-stage Ctrl+A when focus is inside a WYSIWYG CodeMirror fenced code block:
+ * - 1st Ctrl+A selects all lines inside that code block
+ * - 2nd Ctrl+A (when all lines are already selected) escalates to full-document AllSelection in ProseMirror.
+ */
+export function handleFocusedCodeBlockSelectAll(): boolean {
+  for (const view of activeCodeViews) {
+    if (view.handleSelectAllCommand()) return true
+  }
+  return false
 }
 
 export class CodeBlockNodeView implements NodeView {
@@ -179,7 +191,8 @@ export class CodeBlockNodeView implements NodeView {
       },
       onEscape: (unit, dir) => this.handleEscape(unit, dir),
       onExitAfter: () => this.exitToParagraphAfter(),
-      onDeleteIfEmpty: () => this.deleteIfEmpty()
+      onDeleteIfEmpty: () => this.deleteIfEmpty(),
+      onSelectAllDocument: () => this.escalateSelectAllToDocument()
     })
     if (this.pendingSelection) {
       const { anchor, head } = this.pendingSelection
@@ -212,6 +225,29 @@ export class CodeBlockNodeView implements NodeView {
     const head = this.cmBlock.getSelectionHead()
     const coords = this.cmBlock.view.coordsAtPos(head)
     return coords ? coords.top : null
+  }
+
+  handleSelectAllCommand(): boolean {
+    if (this.destroyed || !this.cmBlock || !this.cmBlock.isFocused()) return false
+    const cmView = this.cmBlock.view
+    const sel = cmView.state.selection.main
+    const len = cmView.state.doc.length
+    if (len === 0 || (sel.from === 0 && sel.to === len)) {
+      return this.escalateSelectAllToDocument()
+    }
+    cmView.dispatch({ selection: { anchor: 0, head: len } })
+    return true
+  }
+
+  private escalateSelectAllToDocument(): boolean {
+    if (this.destroyed) return false
+    if (this.cmBlock) {
+      this.cmBlock.view.contentDOM.blur()
+    }
+    const tr = this.view.state.tr.setSelection(new AllSelection(this.view.state.doc))
+    this.view.dispatch(tr)
+    this.view.focus()
+    return true
   }
 
   private deleteIfEmpty(): boolean {

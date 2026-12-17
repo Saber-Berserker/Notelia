@@ -1101,11 +1101,12 @@ test.describe('Markora Desktop E2E Verification', () => {
     page.on('pageerror', (err) => errors.push(err.message))
     await page.waitForSelector('#write .ProseMirror', { timeout: 15000 })
 
-    // 1. Legacy profile with enableTabs: false MUST auto-migrate ONCE to IDEA-style Multi-Tabs ON!
+    // 1. Legacy profile with enableTabs: false MUST auto-migrate ONCE to IDEA-style Multi-Tabs ON and lineWiseCopyCut OFF!
     await expect(page.locator('[data-testid="markora-tabbar"]')).toBeVisible()
     const migratedDisk = JSON.parse(fs.readFileSync(path.join(userDataDir, 'settings.json'), 'utf8'))
     expect(migratedDisk.enableTabs).toBe(true)
-    expect(migratedDisk.settingsSchemaVersion).toBe(2)
+    expect(migratedDisk.lineWiseCopyCut).toBe(false)
+    expect(migratedDisk.settingsSchemaVersion).toBe(3)
 
     await expect(page.locator('.markora-tab')).toHaveCount(1)
     await expect(page.locator('#write h1')).toContainText('Alpha One')
@@ -1340,6 +1341,265 @@ test.describe('Markora Desktop E2E Verification', () => {
     await page.locator('#write .ProseMirror').click()
     await page.keyboard.type('Fresh document from empty screen!')
     await expect(page.locator('#write .ProseMirror')).toContainText('Fresh document from empty screen!')
+
+    expect(errors).toEqual([])
+    await app.close()
+  })
+
+  test('verifies Round 14: list editing (no spurious list item on merge, Enter promote on empty prev item, 2-step indented Backspace) and Ctrl+A -> Ctrl+C copying full code block without line numbers', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'notelia-e2e-r14-'))
+    const userDataDir = path.join(tmpRoot, 'userdata')
+    fs.mkdirSync(userDataDir, { recursive: true })
+
+    // Enable line numbers inside fenced code blocks explicitly so we prove line numbers NEVER leak into Ctrl+A -> Ctrl+C!
+    fs.writeFileSync(
+      path.join(userDataDir, 'settings.json'),
+      JSON.stringify(
+        {
+          theme: 'github',
+          locale: 'zh-CN',
+          showLineNumbersForFence: true,
+          copyMarkdownByDefault: false
+        },
+        null,
+        2
+      ),
+      'utf8'
+    )
+
+    const samplePath = path.join(tmpRoot, 'list-and-copy.md')
+    fs.writeFileSync(
+      samplePath,
+      [
+        '# 列表与代码复制测试',
+        '',
+        '- 第一项',
+        '- 第二项',
+        '',
+        '普通段落',
+        '',
+        '```bash',
+        'echo "hello notelia"',
+        'echo "second code line"',
+        '```'
+      ].join('\n'),
+      'utf8'
+    )
+
+    const app = await electron.launch({
+      args: [path.resolve(process.cwd(), 'out/main/index.js'), samplePath],
+      env: {
+        ...process.env,
+        MARKORA_TEST_USER_DATA: userDataDir
+      }
+    })
+
+    const errors: string[] = []
+    const page = await app.firstWindow()
+    page.on('pageerror', (err) => errors.push(err.message))
+    await page.waitForSelector('#write .ProseMirror', { timeout: 15000 })
+    await expect(page.locator('#write .md-fences[data-lang="bash"] .cm-gutters')).toBeVisible({ timeout: 10000 })
+
+    // 1. Ctrl+A -> Ctrl+C across whole doc WITH line numbers enabled:
+    //    Code block highlights visually (.md-block-selected), AND clipboard contains full code text with ZERO line numbers / Copy button!
+    await page.locator('#write h1').click()
+    await page.keyboard.press('Control+a')
+    await expect(page.locator('#write .md-fences.md-block-selected')).toHaveCount(1)
+    await page.keyboard.press('Control+c')
+    await page.waitForTimeout(200)
+    const copiedPlain = await page.evaluate(() => window.markoraApi.system.readClipboard())
+    expect(copiedPlain.text).toContain('列表与代码复制测试')
+    expect(copiedPlain.text).toContain('echo "hello notelia"')
+    expect(copiedPlain.text).toContain('echo "second code line"')
+    expect(copiedPlain.text).not.toMatch(/\b1\s*\n\s*2\b/)
+    expect(copiedPlain.text).not.toContain('Copy')
+
+    // Also test copyMarkdownByDefault: true -> Ctrl+A -> Ctrl+C outputs clean Markdown including ```bash fence!
+    await page.evaluate(() => window.markoraApi.settings.update({ copyMarkdownByDefault: true }))
+    await page.waitForTimeout(150)
+    await page.keyboard.press('Control+c')
+    await page.waitForTimeout(200)
+    const copiedMd = await page.evaluate(() => window.markoraApi.system.readClipboard())
+    expect(copiedMd.text).toContain('# 列表与代码复制测试')
+    expect(copiedMd.text).toContain('```bash\necho "hello notelia"\necho "second code line"\n```')
+
+    // Also test 2-stage Ctrl+A starting INSIDE the focused CodeMirror code block!
+    await page.evaluate(() => window.markoraApi.settings.update({ copyMarkdownByDefault: false }))
+    await page.locator('#write .md-fences .cm-content').click()
+    await page.waitForTimeout(150)
+    await page.keyboard.press('Control+a') // 1st Ctrl+A -> selects code block only
+    await page.keyboard.press('Control+c')
+    await page.waitForTimeout(150)
+    const codeOnly = await page.evaluate(() => window.markoraApi.system.readClipboard())
+    expect(codeOnly.text.trim()).toBe('echo "hello notelia"\necho "second code line"')
+
+    await page.keyboard.press('Control+a') // 2nd Ctrl+A -> escalates to entire document!
+    await expect(page.locator('#write .md-fences.md-block-selected')).toHaveCount(1)
+    await page.keyboard.press('Control+c')
+    await page.waitForTimeout(150)
+    const fullAfterEscalate = await page.evaluate(() => window.markoraApi.system.readClipboard())
+    expect(fullAfterEscalate.text).toContain('列表与代码复制测试')
+    expect(fullAfterEscalate.text).toContain('echo "second code line"')
+
+    // 2. List Fix 1A: Backspace at start of `普通段落` merges directly onto end of `第二项` (still 2 list items!)
+    const plainPara = page.locator('#write .ProseMirror > p', { hasText: '普通段落' })
+    await plainPara.click()
+    await page.keyboard.press('Home')
+    await page.keyboard.press('Backspace')
+    await expect(page.locator('#write ul > li')).toHaveCount(2)
+    await expect(page.locator('#write ul > li').nth(1)).toHaveText('第二项普通段落')
+
+    // 3. List Fix 1C: 2-step Backspace at start of 2nd list item (`第二项普通段落`)
+    //    Backspace #1 -> indented continuation paragraph inside 1st <li> (no bullet)
+    //    Backspace #2 -> normal flush-left paragraph <p> outside <ul>!
+    await page.keyboard.press('Home')
+    await page.keyboard.press('Backspace')
+    await expect(page.locator('#write ul > li')).toHaveCount(1)
+    await expect(page.locator('#write ul > li > p')).toHaveCount(2)
+    await expect(page.locator('#write ul > li > p').nth(1)).toHaveText('第二项普通段落')
+
+    await page.keyboard.press('Backspace')
+    await expect(page.locator('#write ul > li > p')).toHaveCount(1)
+    await expect(page.locator('#write .ProseMirror > p', { hasText: '第二项普通段落' })).toBeVisible()
+
+    // 4. List Fix 1B: Enter at offset 0 of non-empty list item:
+    //    1st Enter creates 1 empty item above; 2nd Enter keeps empty item above & lifts current item out to normal paragraph!
+    await page.locator('#write ul > li > p').first().click()
+    await page.keyboard.press('End')
+    await page.keyboard.press('Enter')
+    await page.keyboard.type('末尾列表项')
+    await page.keyboard.press('Home')
+    await page.keyboard.press('Enter') // 1st Enter -> empty <li> above
+    await expect(page.locator('#write ul > li')).toHaveCount(3)
+    await page.keyboard.press('Enter') // 2nd Enter -> lifts `末尾列表项` to normal <p>, keeps empty <li> above!
+    await expect(page.locator('#write ul > li')).toHaveCount(2)
+    await expect(page.locator('#write .ProseMirror > p', { hasText: '末尾列表项' })).toBeVisible()
+
+    expect(errors).toEqual([])
+    await app.close()
+  })
+
+  test('verifies Round 15 writing habits (H1 heading Backspace, H2 Markdown paste, H3 1st-item Tab no-op, H4 configurable lineWiseCopyCut default No-op, H5 auto-pair brackets/Markdown, H6 task Backspace -> bullet)', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'notelia-e2e-r15-'))
+    const userDataDir = path.join(tmpRoot, 'userdata')
+    fs.mkdirSync(userDataDir, { recursive: true })
+
+    const samplePath = path.join(tmpRoot, 'habits.md')
+    fs.writeFileSync(
+      samplePath,
+      [
+        '# 一级标题',
+        '',
+        '## 二级标题',
+        '',
+        '- 列表第一项',
+        '- 列表第二项',
+        '',
+        '普通分隔段',
+        '',
+        '- [ ] 待办任务一',
+        '- [x] 待办任务二',
+        '',
+        '整行复制测试段落'
+      ].join('\n'),
+      'utf8'
+    )
+
+    const app = await electron.launch({
+      args: [path.resolve(process.cwd(), 'out/main/index.js'), samplePath],
+      env: {
+        ...process.env,
+        MARKORA_TEST_USER_DATA: userDataDir
+      }
+    })
+
+    const errors: string[] = []
+    const page = await app.firstWindow()
+    page.on('pageerror', (err) => errors.push(err.message))
+    await page.waitForSelector('#write .ProseMirror', { timeout: 15000 })
+
+    // H1: Backspace at start of `## 二级标题` downgrades to <p>二级标题</p> instead of merging into H1
+    await page.locator('#write h2').click()
+    await page.keyboard.press('Home')
+    await page.keyboard.press('Backspace')
+    await expect(page.locator('#write h2')).toHaveCount(0)
+    await expect(page.locator('#write h1')).toHaveText('一级标题')
+    await expect(page.locator('#write .ProseMirror > p', { hasText: '二级标题' })).toBeVisible()
+
+    // H3: Tab at offset 0 of 1st bullet item inserts NO spaces (clean no-op); Tab on 2nd item still indents
+    const firstBullet = page.locator('#write ul:not(.task-list) > li > p').first()
+    await firstBullet.click()
+    await page.keyboard.press('Home')
+    await page.keyboard.press('Tab')
+    await expect(firstBullet).toHaveText('列表第一项')
+    const secondBullet = page.locator('#write ul:not(.task-list) > li > p').nth(1)
+    await secondBullet.click()
+    await page.keyboard.press('Home')
+    await page.keyboard.press('Tab')
+    await expect(page.locator('#write ul:not(.task-list) ul > li')).toHaveCount(1)
+
+    // H6: Backspace at start of `- [ ] 待办任务一` first removes checkbox -> plain bullet <li>, 2nd Backspace -> plain <p>
+    const firstTaskP = page.locator('#write ul.task-list > li p').first()
+    await firstTaskP.click()
+    await page.keyboard.press('Home')
+    await page.keyboard.press('Backspace')
+    await expect(page.locator('#write ul.task-list > li')).toHaveCount(1)
+    await expect(page.locator('#write ul:not(.task-list) > li', { hasText: '待办任务一' })).toHaveCount(1)
+    await page.keyboard.press('Backspace')
+    await expect(page.locator('#write .ProseMirror > p', { hasText: '待办任务一' })).toBeVisible()
+
+    // H4: Default lineWiseCopyCut is FALSE (strict No-op on empty selection for BOTH Ctrl+C and Ctrl+X!)
+    const copyPara = page.locator('#write .ProseMirror > p', { hasText: '整行复制测试段落' })
+    await page.evaluate(() => window.markoraApi.system.copyToClipboard({ text: 'SENTINEL_KEEP' }))
+    await copyPara.click()
+    await page.keyboard.press('End')
+    await page.keyboard.press('Control+c')
+    await page.keyboard.press('Control+x')
+    await page.waitForTimeout(150)
+    const afterNoopCopy = await page.evaluate(() => window.markoraApi.system.readClipboard())
+    expect(afterNoopCopy.text).toBe('SENTINEL_KEEP')
+    await expect(copyPara).toHaveText('整行复制测试段落')
+
+    // Enable lineWiseCopyCut in Preferences -> empty-selection Ctrl+C now copies the whole paragraph!
+    await page.evaluate(() => window.markoraApi.settings.update({ lineWiseCopyCut: true }))
+    await page.waitForTimeout(150)
+    await page.keyboard.press('End')
+    await page.keyboard.press('Control+c')
+    await page.waitForTimeout(150)
+    const afterLineCopy = await page.evaluate(() => window.markoraApi.system.readClipboard())
+    expect(afterLineCopy.text).toBe('整行复制测试段落')
+    await page.evaluate(() => window.markoraApi.settings.update({ lineWiseCopyCut: false }))
+
+    // H2: Ctrl+V plain-text Markdown parses into rich WYSIWYG nodes (h3 + ul), while Ctrl+Shift+V pastes raw plain text
+    await copyPara.click()
+    await page.keyboard.press('End')
+    await page.keyboard.press('Enter')
+    await page.evaluate(() =>
+      window.markoraApi.system.copyToClipboard({ text: '### 粘贴生成的标题\n\n- 粘贴条目A\n- 粘贴条目B' })
+    )
+    await page.keyboard.press('Control+v')
+    await expect(page.locator('#write h3', { hasText: '粘贴生成的标题' })).toBeVisible({ timeout: 5000 })
+    await expect(page.locator('#write li', { hasText: '粘贴条目A' })).toBeVisible()
+
+    // Ctrl+Shift+V pastes raw Markdown literally without rendering as <h3>
+    await page.locator('#write li', { hasText: '粘贴条目B' }).click()
+    await page.keyboard.press('End')
+    await page.keyboard.press('Enter')
+    await page.keyboard.press('Enter')
+    await page.evaluate(() => window.markoraApi.system.copyToClipboard({ text: '### 保持纯文本' }))
+    await page.keyboard.press('Control+Shift+V')
+    await expect(page.locator('#write .ProseMirror > p', { hasText: '### 保持纯文本' })).toBeVisible({ timeout: 5000 })
+    await expect(page.locator('#write h3', { hasText: '保持纯文本' })).toHaveCount(0)
+
+    // H5: Auto-pair brackets/quotes, pair-Backspace, skip closing, and [link](url) conversion
+    await page.keyboard.press('Enter')
+    await page.keyboard.type('(auto)')
+    await page.keyboard.type(' (')
+    await page.keyboard.press('Backspace') // deletes both `(` and `)`!
+    await page.keyboard.type("don't [Notelia](https://example.com)")
+    const lastP = page.locator('#write .ProseMirror > p').last()
+    await expect(lastP).toContainText("(auto) don't Notelia")
+    await expect(lastP.locator('a[href="https://example.com"]')).toHaveText('Notelia')
 
     expect(errors).toEqual([])
     await app.close()

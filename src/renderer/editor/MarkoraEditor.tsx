@@ -1,10 +1,10 @@
 import React, { useEffect, useImperativeHandle, useRef, useState } from 'react'
-import { EditorState, Selection, TextSelection } from 'prosemirror-state'
-import { EditorView } from 'prosemirror-view'
-import { baseKeymap, chainCommands, exitCode, toggleMark } from 'prosemirror-commands'
+import { Fragment, Slice } from 'prosemirror-model'
+import { AllSelection, EditorState, Plugin, Selection, TextSelection } from 'prosemirror-state'
+import { Decoration, DecorationSet, EditorView } from 'prosemirror-view'
+import { baseKeymap, chainCommands, exitCode, selectAll, toggleMark } from 'prosemirror-commands'
 import { history, undo, redo } from 'prosemirror-history'
 import { keymap } from 'prosemirror-keymap'
-import { splitListItem } from 'prosemirror-schema-list'
 import { dropCursor } from 'prosemirror-dropcursor'
 import { gapCursor } from 'prosemirror-gapcursor'
 import { columnResizing, goToNextCell, isInTable, tableEditing } from 'prosemirror-tables'
@@ -12,6 +12,13 @@ import type { AppSettings, OutlineItem, WordCountStats } from '@shared/types'
 import { markoraSchema, type AlertKind, type DiagramKind } from './schema'
 import { extractYamlMetadata, parseMarkdownToDoc, parseMarkdownToDocWithLineMap } from './markdown/parser'
 import { serializeDocToMarkdown } from './markdown/serializer'
+import {
+  buildClipboardPayload,
+  buildCurrentBlockClipboardPayload,
+  deleteCurrentBlockForCut,
+  serializeSelectionToMarkdown,
+  sliceToPlainText
+} from './clipboardSerializer'
 import {
   mapProseMirrorPosToSourceCursor,
   mapSourceCursorToProseMirrorPos,
@@ -36,9 +43,22 @@ import {
   createMarkdownBlockEnterCommand
 } from './plugins/inputRules'
 import {
+  handleListBackspaceCommand,
+  handleListDeleteCommand,
+  handleListEnterCommand,
+  handleListFirstItemTabNoop
+} from './plugins/listEditingCommands'
+import {
+  createAutoPairBackspaceCommand,
+  createAutoPairPlugin,
+  handleHeadingStartBackspaceCommand,
+  pasteMarkdownPlainText
+} from './plugins/editorErgonomics'
+import {
   CodeBlockNodeView,
   getFocusedCodeBlockCursorViewportTop,
   getFocusedCodeBlockPmPos,
+  handleFocusedCodeBlockSelectAll,
   prefetchCodeBlockRuntime,
   refreshAllCodeBlockThemes
 } from './nodeviews/codeBlockNodeView'
@@ -264,17 +284,46 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
       doc,
       plugins: [
         history(),
+        createAutoPairPlugin(() => settingsRef.current),
         buildMarkoraInputRules(() => settingsRef.current),
         createCursorRevealPlugin(() => ({ expandSimpleBlock: settingsRef.current.expandSimpleBlock })),
         createLineGapClickPlugin(),
         createCustomCaretPlugin(),
         createTrailingEmptyLinePlugin(),
         createSearchPlugin(),
+        new Plugin({
+          props: {
+            decorations(st) {
+              const { selection, doc } = st
+              if (selection.empty) return DecorationSet.empty
+              const isAll = selection instanceof AllSelection
+              const decos: Decoration[] = []
+              const { from, to } = selection
+              doc.nodesBetween(from, to, (node, pos) => {
+                if (
+                  node.type === markoraSchema.nodes.code_block ||
+                  node.type === markoraSchema.nodes.math_block ||
+                  node.type === markoraSchema.nodes.diagram_block ||
+                  node.type === markoraSchema.nodes.yaml_front_matter ||
+                  node.type === markoraSchema.nodes.html_block
+                ) {
+                  if (isAll || (from <= pos && to >= pos + node.nodeSize)) {
+                    decos.push(Decoration.node(pos, pos + node.nodeSize, { class: 'md-block-selected' }))
+                  }
+                  return false
+                }
+                return true
+              })
+              return decos.length > 0 ? DecorationSet.create(doc, decos) : DecorationSet.empty
+            }
+          }
+        }),
         columnResizing(),
         tableEditing(),
         dropCursor({ color: 'var(--primary-color)', width: 2 }),
         gapCursor(),
         keymap({
+          'Mod-a': selectAll,
           'Mod-z': undo,
           'Mod-y': redo,
           'Mod-Shift-z': redo,
@@ -307,11 +356,16 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
           }),
           Enter: chainCommands(
             createMarkdownBlockEnterCommand(() => settingsRef.current),
-            splitListItem(markoraSchema.nodes.task_item),
-            splitListItem(markoraSchema.nodes.list_item)
+            handleListEnterCommand
           ),
-          Backspace: createAlertBlockBackspaceCommand(),
-          Tab: chainCommands(goToNextCell(1), indentList(), (st, disp) => {
+          Backspace: chainCommands(
+            createAutoPairBackspaceCommand(() => settingsRef.current),
+            createAlertBlockBackspaceCommand(),
+            handleHeadingStartBackspaceCommand,
+            handleListBackspaceCommand
+          ),
+          Delete: handleListDeleteCommand,
+          Tab: chainCommands(goToNextCell(1), indentList(), handleListFirstItemTabNoop, (st, disp) => {
             if (disp) disp(st.tr.insertText(' '.repeat(settingsRef.current.indentSize || 2)))
             return true
           }),
@@ -332,6 +386,9 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
     const view = new EditorView(mountEl, {
       state,
       editable: () => !readonlyRef.current,
+      clipboardTextSerializer(slice) {
+        return sliceToPlainText(slice)
+      },
       nodeViews: {
         code_block: (node, v, getPos) =>
           new CodeBlockNodeView(node, v, getPos, () => ({
@@ -431,7 +488,65 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
           }
           return false
         },
-        paste(_v, evt) {
+        copy(v, evt) {
+          if (!evt.clipboardData) return false
+          if (v.state.selection.empty) {
+            if (!settingsRef.current.lineWiseCopyCut) {
+              evt.preventDefault()
+              return true
+            }
+            const blockPayload = buildCurrentBlockClipboardPayload(
+              v.state,
+              settingsRef.current,
+              getSerializeOptions()
+            )
+            if (blockPayload) {
+              evt.clipboardData.setData('text/plain', blockPayload.text)
+              if (blockPayload.html) evt.clipboardData.setData('text/html', blockPayload.html)
+            }
+            evt.preventDefault()
+            return true
+          }
+          const ephemeral = Boolean(trailingEmptyLinePluginKey.getState(v.state)?.active)
+          const payload = buildClipboardPayload(v.state, settingsRef.current, getSerializeOptions(), ephemeral)
+          evt.clipboardData.setData('text/plain', payload.text)
+          if (payload.html) evt.clipboardData.setData('text/html', payload.html)
+          evt.preventDefault()
+          return true
+        },
+        cut(v, evt) {
+          if (!evt.clipboardData) return false
+          if (v.state.selection.empty) {
+            if (!settingsRef.current.lineWiseCopyCut) {
+              evt.preventDefault()
+              return true
+            }
+            const blockPayload = buildCurrentBlockClipboardPayload(
+              v.state,
+              settingsRef.current,
+              getSerializeOptions()
+            )
+            if (blockPayload) {
+              evt.clipboardData.setData('text/plain', blockPayload.text)
+              if (blockPayload.html) evt.clipboardData.setData('text/html', blockPayload.html)
+              if (!readonlyRef.current) {
+                deleteCurrentBlockForCut(v.state, v.dispatch)
+              }
+            }
+            evt.preventDefault()
+            return true
+          }
+          const ephemeral = Boolean(trailingEmptyLinePluginKey.getState(v.state)?.active)
+          const payload = buildClipboardPayload(v.state, settingsRef.current, getSerializeOptions(), ephemeral)
+          evt.clipboardData.setData('text/plain', payload.text)
+          if (payload.html) evt.clipboardData.setData('text/html', payload.html)
+          evt.preventDefault()
+          if (!readonlyRef.current) {
+            v.dispatch(v.state.tr.deleteSelection().scrollIntoView())
+          }
+          return true
+        },
+        paste(v, evt) {
           const clip = evt.clipboardData
           if (!clip) return false
           // Check pasted image files first
@@ -449,6 +564,14 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
                 reader.readAsDataURL(file)
                 return true
               }
+            }
+          }
+          // H2 (Typora habit): Parse plain-text Markdown on Ctrl+V when clipboard has no text/html
+          if (!readonlyRef.current && !clip.getData('text/html')) {
+            const plainText = clip.getData('text/plain')
+            if (plainText && pasteMarkdownPlainText(v, plainText, getParseOptions())) {
+              evt.preventDefault()
+              return true
             }
           }
           return false
@@ -571,7 +694,8 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
           onChangeMarkdown(nextText, outline, stats)
         },
         initialCursor,
-        desiredSourceOffsetY
+        desiredSourceOffsetY,
+        () => settingsRef.current.lineWiseCopyCut
       )
       localHandle = handle
       sourceHandleRef.current = handle
@@ -739,37 +863,61 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
         case 'edit:redo':
           run(redo)
           break
+        case 'edit:select-all': {
+          if (sourceHandleRef.current) {
+            const cm = sourceHandleRef.current.view
+            cm.dispatch({ selection: { anchor: 0, head: cm.state.doc.length } })
+            cm.focus()
+            break
+          }
+          if (handleFocusedCodeBlockSelectAll()) {
+            break
+          }
+          selectAll(view.state, view.dispatch)
+          view.focus()
+          break
+        }
         case 'edit:copy-markdown': {
-          const sel = view.state.selection
-          const md = sel.empty
-            ? serializeCurrent(view)
-            : serializeDocToMarkdown(
-                markoraSchema.nodes.doc.create(null, sel.content().content.childCount > 0 ? undefined : [markoraSchema.nodes.paragraph.create()])
-              )
-          const text = sel.empty ? md : view.state.doc.textBetween(sel.from, sel.to, '\n\n')
+          const ephemeral = Boolean(trailingEmptyLinePluginKey.getState(view.state)?.active)
+          const text = serializeSelectionToMarkdown(view.state, getSerializeOptions(), ephemeral)
           void window.markoraApi.system.copyToClipboard({ text })
-          onToast('Copied as Markdown')
+          onToast(settingsRef.current.locale === 'zh-CN' ? '已复制为 Markdown' : 'Copied as Markdown')
           break
         }
         case 'edit:copy-html': {
           const html = pmMountRef.current?.querySelector('.ProseMirror')?.innerHTML || ''
           void window.markoraApi.system.copyToClipboard({ text: html, html })
-          onToast('Copied as HTML')
+          onToast(settingsRef.current.locale === 'zh-CN' ? '已复制为 HTML' : 'Copied as HTML')
           break
         }
         case 'edit:copy-plain': {
-          const sel = view.state.selection
-          const text = sel.empty
-            ? view.state.doc.textBetween(0, view.state.doc.content.size, '\n')
-            : view.state.doc.textBetween(sel.from, sel.to, '\n')
+          const ephemeral = Boolean(trailingEmptyLinePluginKey.getState(view.state)?.active)
+          const payload = buildClipboardPayload(
+            view.state,
+            { copyMarkdownByDefault: false },
+            getSerializeOptions(),
+            ephemeral
+          )
+          const text = view.state.selection.empty
+            ? sliceToPlainText(view.state.doc.slice(0, view.state.doc.content.size))
+            : payload.plainText
           void window.markoraApi.system.copyToClipboard({ text })
-          onToast('Copied as Plain Text')
+          onToast(settingsRef.current.locale === 'zh-CN' ? '已复制为纯文本' : 'Copied as Plain Text')
           break
         }
         case 'edit:paste-plain':
           void window.markoraApi.system.readClipboard().then((clip) => {
-            if (clip.text) {
-              view.dispatch(view.state.tr.insertText(clip.text))
+            if (clip.text && !readonlyRef.current) {
+              const normalized = clip.text.replace(/\r\n/g, '\n')
+              const lines = normalized.split('\n')
+              if (lines.length === 1 || view.state.selection.$from.parent.type.spec.code) {
+                view.dispatch(view.state.tr.insertText(normalized).scrollIntoView())
+              } else {
+                const paras = lines.map((line) =>
+                  markoraSchema.nodes.paragraph.create(null, line ? [markoraSchema.text(line)] : [])
+                )
+                view.dispatch(view.state.tr.replaceSelection(new Slice(Fragment.from(paras), 1, 1)).scrollIntoView())
+              }
               view.focus()
             }
           })

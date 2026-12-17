@@ -364,6 +364,26 @@ body.indent-first-line #write p {
   background: transparent;
   border-right: 1px solid rgba(128, 128, 128, 0.16);
   color: var(--control-text-color);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+#write .md-fences .cm-gutterElement {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+#write .md-fences.md-block-selected,
+#write .md-math-block.md-block-selected,
+#write .md-diagram-block.md-block-selected,
+#write .md-meta-block.md-block-selected,
+#write .md-html-block.md-block-selected {
+  box-shadow: inset 0 0 0 1.5px rgba(65, 131, 196, 0.52);
+  background: var(--select-text-bg-color, rgba(65, 131, 196, 0.18));
+}
+
+#write .md-fences.md-block-selected .cm-line {
+  background: var(--select-text-bg-color, rgba(65, 131, 196, 0.22));
 }
 
 #write .md-fences .cm-focused {
@@ -379,6 +399,8 @@ body.indent-first-line #write p {
   border-top: 1px solid rgba(128, 128, 128, 0.12);
   font-size: 11px;
   color: var(--control-text-color);
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 #write .md-fences-lang-input {
@@ -408,6 +430,8 @@ body.indent-first-line #write p {
   font-size: 11px;
   padding: 2px 6px;
   border-radius: 3px;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 #write .md-fences-copy-btn:hover {
