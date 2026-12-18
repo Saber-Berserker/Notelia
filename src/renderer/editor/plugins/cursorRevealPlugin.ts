@@ -1,6 +1,7 @@
 import { Plugin, PluginKey, TextSelection, type Command, type EditorState } from 'prosemirror-state'
 import { Decoration, DecorationSet, type EditorView } from 'prosemirror-view'
-import type { Mark, Node as PMNode } from 'prosemirror-model'
+import { Fragment, type Mark, type Node as PMNode } from 'prosemirror-model'
+import { markoraSchema } from '../schema'
 
 export interface SearchQueryState {
   query: string
@@ -16,9 +17,39 @@ export const searchPluginKey = new PluginKey<SearchQueryState>('markora-search')
 /** Transaction meta tag indicating an explicit mark-exit (e.g. InputRule completion or boundary escape). */
 export const INLINE_MARK_EXIT_META = 'markora-inline-mark-exit'
 
+/** Plugin key & meta tag tracking exact sub-character caret offset across inline Markdown delimiters. */
+export const inlineBoundaryPluginKey = new PluginKey<InlineBoundaryPluginState>('markora-inline-boundary')
+export const INLINE_BOUNDARY_META = 'markora-inline-boundary-set'
+
+export interface InlineBoundarySegment {
+  mark: Mark
+  side: 'open' | 'close'
+  range: { from: number; to: number }
+  openTok: string
+  closeTok: string
+  segText: string
+  segStart: number
+  segEnd: number
+}
+
+export interface InlineBoundaryDescriptor {
+  pos: number
+  segments: InlineBoundarySegment[]
+  totalLen: number
+  neutralOffset: number
+  sharedMarks: readonly Mark[]
+}
+
+export interface InlineBoundaryPluginState {
+  pos: number
+  offset: number
+}
+
 /** Typora-style ephemeral (.unholdable) trailing empty paragraph plugin state & meta. */
 export const trailingEmptyLinePluginKey = new PluginKey<{ active: boolean }>('markora-trailing-empty')
 export const EPHEMERAL_NO_DIRTY_META = 'markora-ephemeral-no-dirty'
+
+const MARK_ORDER = ['link', 'strong', 'em', 'strike', 'underline', 'highlight', 'superscript', 'subscript', 'code']
 
 const MARK_SYNTAX: Record<string, (mark: Mark) => [string, string]> = {
   strong: () => ['**', '**'],
@@ -47,12 +78,27 @@ const DOUBLE_CHAR_CLOSE_DELIM: Record<string, string> = {
 
 const INLINE_MARK_TAG_SELECTOR = 'code, strong, b, em, i, del, s, mark, u, sup:not(.md-footnote), sub, a[href]'
 
-function makeMetaWidget(text: string, extraClass = ''): HTMLElement {
+function makeMetaWidget(
+  text: string,
+  extraClass = '',
+  metaAttrs?: { pos?: number; segStart?: number; len?: number; caretBefore?: boolean; caretAfter?: boolean }
+): HTMLElement {
   const span = document.createElement('span')
   span.className = extraClass ? `md-meta ${extraClass}` : 'md-meta'
   span.textContent = text
   span.setAttribute('aria-hidden', 'true')
+  if (metaAttrs) {
+    if (typeof metaAttrs.pos === 'number') span.dataset.metaPos = String(metaAttrs.pos)
+    if (typeof metaAttrs.segStart === 'number') span.dataset.metaSegStart = String(metaAttrs.segStart)
+    if (typeof metaAttrs.len === 'number') span.dataset.metaLen = String(metaAttrs.len)
+    if (metaAttrs.caretBefore) span.dataset.mdCaretBefore = 'true'
+    if (metaAttrs.caretAfter) span.dataset.mdCaretAfter = 'true'
+  }
   return span
+}
+
+function sortInlineMarks(marks: readonly Mark[]): Mark[] {
+  return [...marks].sort((a, b) => MARK_ORDER.indexOf(a.type.name) - MARK_ORDER.indexOf(b.type.name))
 }
 
 function sameMarkSet(a: readonly Mark[], b: readonly Mark[]): boolean {
@@ -67,7 +113,7 @@ function getActiveInlineMarks(state: EditorState): readonly Mark[] {
 
 function getInlineMarksOfNode(node: PMNode | null): readonly Mark[] {
   if (!node || !node.isText) return []
-  return node.marks.filter((m) => Boolean(MARK_SYNTAX[m.type.name]))
+  return sortInlineMarks(node.marks.filter((m) => Boolean(MARK_SYNTAX[m.type.name])))
 }
 
 export function findMarkRange(doc: PMNode, pos: number, mark: Mark): { from: number; to: number } | null {
@@ -107,10 +153,271 @@ export function findMarkRange(doc: PMNode, pos: number, mark: Mark): { from: num
 }
 
 /**
- * Typora-aligned ArrowRight boundary command:
- * 1) Outside left edge of a mark (|<code>abc</code>) -> step INSIDE left edge (`|abc`).
- * 2) Inside right edge of an active mark (`abc|`) -> step OUTSIDE right edge (<code>abc</code>|).
- * 3) Stepping from penultimate char inside a mark onto range.to (`ab|c` -> `abc|`) -> preserve active marks at range.to.
+ * Builds the unified left-to-right delimiter segment layout at `pos` when `pos` touches
+ * the opening and/or closing edge of one or more inline Markdown marks.
+ */
+export function getInlineBoundaryAtPos(doc: PMNode, pos: number): InlineBoundaryDescriptor | null {
+  const $pos = doc.resolve(pos)
+  if (!$pos.parent.isTextblock) return null
+
+  const beforeMarks = getInlineMarksOfNode($pos.nodeBefore)
+  const afterMarks = getInlineMarksOfNode($pos.nodeAfter)
+
+  const sharedMarks = beforeMarks.filter((m) => afterMarks.some((am) => am.eq(m)))
+  // Closing delimiters appear inner-to-outer (reverse of MARK_ORDER)
+  const endingMarks = beforeMarks.filter((m) => !afterMarks.some((am) => am.eq(m))).reverse()
+  // Opening delimiters appear outer-to-inner (MARK_ORDER)
+  const startingMarks = afterMarks.filter((m) => !beforeMarks.some((bm) => bm.eq(m)))
+
+  if (endingMarks.length === 0 && startingMarks.length === 0) return null
+
+  const segments: InlineBoundarySegment[] = []
+  let cursor = 0
+
+  for (const mark of endingMarks) {
+    const formatter = MARK_SYNTAX[mark.type.name]
+    if (!formatter) continue
+    const range = findMarkRange(doc, pos, mark)
+    if (!range) continue
+    const [openTok, closeTok] = formatter(mark)
+    segments.push({
+      mark,
+      side: 'close',
+      range,
+      openTok,
+      closeTok,
+      segText: closeTok,
+      segStart: cursor,
+      segEnd: cursor + closeTok.length
+    })
+    cursor += closeTok.length
+  }
+
+  const neutralOffset = cursor
+
+  for (const mark of startingMarks) {
+    const formatter = MARK_SYNTAX[mark.type.name]
+    if (!formatter) continue
+    const range = findMarkRange(doc, pos, mark)
+    if (!range) continue
+    const [openTok, closeTok] = formatter(mark)
+    segments.push({
+      mark,
+      side: 'open',
+      range,
+      openTok,
+      closeTok,
+      segText: openTok,
+      segStart: cursor,
+      segEnd: cursor + openTok.length
+    })
+    cursor += openTok.length
+  }
+
+  if (segments.length === 0) return null
+  return {
+    pos,
+    segments,
+    totalLen: cursor,
+    neutralOffset,
+    sharedMarks
+  }
+}
+
+function computeMarksForBoundaryOffset(boundary: InlineBoundaryDescriptor, offset: number): Mark[] {
+  // Strictly inside any delimiter segment -> no marks active (typing materializes & edits delimiter)
+  for (const seg of boundary.segments) {
+    if (offset > seg.segStart && offset < seg.segEnd) {
+      return [...boundary.sharedMarks]
+    }
+  }
+  const active: Mark[] = [...boundary.sharedMarks]
+  for (const seg of boundary.segments) {
+    if (seg.side === 'close' && seg.segStart >= offset) {
+      active.push(seg.mark)
+    } else if (seg.side === 'open' && seg.segEnd <= offset) {
+      active.push(seg.mark)
+    }
+  }
+  return sortInlineMarks(active)
+}
+
+function deriveOffsetFromStoredMarks(boundary: InlineBoundaryDescriptor, storedMarks: readonly Mark[]): number {
+  const candidates: number[] = [boundary.neutralOffset, 0, boundary.totalLen]
+  for (const seg of boundary.segments) {
+    candidates.push(seg.segStart, seg.segEnd)
+  }
+  const unique = Array.from(new Set(candidates))
+  for (const off of unique) {
+    const expected = computeMarksForBoundaryOffset(boundary, off)
+    if (sameMarkSet(expected, storedMarks.filter((m) => Boolean(MARK_SYNTAX[m.type.name])))) {
+      return off
+    }
+  }
+  return boundary.neutralOffset
+}
+
+export function getEffectiveInlineBoundaryOffset(
+  state: EditorState,
+  boundary: InlineBoundaryDescriptor | null
+): number {
+  if (!boundary) return 0
+  const pluginState = inlineBoundaryPluginKey.getState(state)
+  if (pluginState && pluginState.pos === boundary.pos) {
+    return Math.max(0, Math.min(boundary.totalLen, pluginState.offset))
+  }
+  if (state.storedMarks !== null) {
+    return deriveOffsetFromStoredMarks(boundary, state.storedMarks)
+  }
+  return boundary.neutralOffset
+}
+
+/**
+ * Returns true if the cursor currently sits strictly INSIDE a multi-character inline Markdown delimiter
+ * (e.g. `**xyz*|*` or `*|*xyz**`), so auto-pair plugins yield cleanly to raw delimiter editing.
+ */
+export function isCursorStrictlyInsideInlineDelimiter(state: EditorState): boolean {
+  if (!state.selection.empty) return false
+  const boundary = getInlineBoundaryAtPos(state.doc, state.selection.from)
+  if (!boundary) return false
+  const offset = getEffectiveInlineBoundaryOffset(state, boundary)
+  return boundary.segments.some((seg) => offset > seg.segStart && offset < seg.segEnd)
+}
+
+function stripMarkFromNodes(fragment: Fragment, targetMark: Mark): PMNode[] {
+  const out: PMNode[] = []
+  fragment.forEach((child) => {
+    const nextMarks = child.marks.filter((m) => !m.eq(targetMark))
+    if (child.isText) {
+      out.push(child.mark(nextMarks))
+    } else if (child.content.size > 0) {
+      out.push(child.copy(Fragment.from(stripMarkFromNodes(child.content, targetMark))).mark(nextMarks))
+    } else {
+      out.push(child.mark(nextMarks))
+    }
+  })
+  return out
+}
+
+/**
+ * Materializes a formatted inline mark range `[range.from, range.to]` back into editable raw
+ * Markdown syntax with a delimiter edit applied (delete 1 char or insert text at `localIdx`),
+ * preserving all other sibling/outer marks and placing the caret at the exact edit position!
+ */
+function materializeMarkWithDelimiterEdit(
+  state: EditorState,
+  seg: InlineBoundarySegment,
+  edit:
+    | { kind: 'delete'; localIdx: number }
+    | { kind: 'insert'; localIdx: number; text: string }
+): { tr: ReturnType<EditorState['tr']['replaceWith']> } {
+  const { range, mark, side, openTok, closeTok } = seg
+  const innerSlice = state.doc.slice(range.from, range.to)
+  const strippedInner = stripMarkFromNodes(innerSlice.content, mark)
+  const outerMarks = state.doc
+    .resolve(range.from)
+    .marks()
+    .filter((m) => !m.eq(mark) && Boolean(MARK_SYNTAX[m.type.name]))
+
+  let nextOpen = openTok
+  let nextClose = closeTok
+  let cursorPos = range.from
+
+  const innerLen = strippedInner.reduce((sum, n) => sum + n.nodeSize, 0)
+
+  if (side === 'open') {
+    if (edit.kind === 'delete') {
+      nextOpen = openTok.slice(0, edit.localIdx) + openTok.slice(edit.localIdx + 1)
+      cursorPos = range.from + edit.localIdx
+    } else {
+      nextOpen = openTok.slice(0, edit.localIdx) + edit.text + openTok.slice(edit.localIdx)
+      cursorPos = range.from + edit.localIdx + edit.text.length
+    }
+  } else {
+    if (edit.kind === 'delete') {
+      nextClose = closeTok.slice(0, edit.localIdx) + closeTok.slice(edit.localIdx + 1)
+      cursorPos = range.from + nextOpen.length + innerLen + edit.localIdx
+    } else {
+      nextClose = closeTok.slice(0, edit.localIdx) + edit.text + closeTok.slice(edit.localIdx)
+      cursorPos = range.from + nextOpen.length + innerLen + edit.localIdx + edit.text.length
+    }
+  }
+
+  const replacement: PMNode[] = []
+  if (nextOpen) replacement.push(markoraSchema.text(nextOpen, outerMarks))
+  replacement.push(...strippedInner)
+  if (nextClose) replacement.push(markoraSchema.text(nextClose, outerMarks))
+
+  const tr = state.tr.replaceWith(range.from, range.to, replacement)
+  const clampedCursor = Math.max(range.from, Math.min(cursorPos, tr.doc.content.size))
+  tr.setSelection(TextSelection.create(tr.doc, clampedCursor))
+  tr.setStoredMarks(outerMarks)
+  tr.setMeta(INLINE_MARK_EXIT_META, true)
+  return { tr }
+}
+
+/**
+ * Typora character-by-character Backspace across inline Markdown delimiters:
+ * Pressing Backspace at `**xyz**|`, `**xyz*|*`, `**|xyz**`, `*|*xyz**`, `` `abc`| ``, `==hi==|`, `[a](url)|`
+ * deletes the delimiter character directly to the left of the caret and unwraps the mark into editable raw text!
+ */
+export const handleInlineDelimiterBackspaceCommand: Command = (state, dispatch) => {
+  const { selection, doc } = state
+  if (!selection.empty) return false
+  const { from, $from } = selection
+  if (!$from.parent.isTextblock) return false
+
+  const boundary = getInlineBoundaryAtPos(doc, from)
+  if (!boundary) return false
+  const offset = getEffectiveInlineBoundaryOffset(state, boundary)
+  if (offset <= 0) return false
+
+  const charIdx = offset - 1
+  const seg = boundary.segments.find((s) => charIdx >= s.segStart && charIdx < s.segEnd)
+  if (!seg) return false
+
+  if (!dispatch) return true
+  const { tr } = materializeMarkWithDelimiterEdit(state, seg, {
+    kind: 'delete',
+    localIdx: charIdx - seg.segStart
+  })
+  dispatch(tr.scrollIntoView())
+  return true
+}
+
+/**
+ * Typora character-by-character forward Delete across inline Markdown delimiters:
+ * Pressing Delete at `|**xyz**`, `*|*xyz**`, `**xyz|**`, `**xyz*|*` deletes the delimiter char
+ * directly to the right of the caret and unwraps the mark into editable raw text!
+ */
+export const handleInlineDelimiterDeleteCommand: Command = (state, dispatch) => {
+  const { selection, doc } = state
+  if (!selection.empty) return false
+  const { from, $from } = selection
+  if (!$from.parent.isTextblock) return false
+
+  const boundary = getInlineBoundaryAtPos(doc, from)
+  if (!boundary) return false
+  const offset = getEffectiveInlineBoundaryOffset(state, boundary)
+  if (offset >= boundary.totalLen) return false
+
+  const charIdx = offset
+  const seg = boundary.segments.find((s) => charIdx >= s.segStart && charIdx < s.segEnd)
+  if (!seg) return false
+
+  if (!dispatch) return true
+  const { tr } = materializeMarkWithDelimiterEdit(state, seg, {
+    kind: 'delete',
+    localIdx: charIdx - seg.segStart
+  })
+  dispatch(tr.scrollIntoView())
+  return true
+}
+
+/**
+ * Typora-aligned ArrowRight character-by-character delimiter stepping:
+ * - Walks 1 delimiter character per keypress (`|**xyz**` -> `*|*xyz**` -> `**|xyz**`; `**xyz|**` -> `**xyz*|*` -> `**xyz**|`).
+ * - Walking from the penultimate char inside a mark onto its right edge lands inside right edge (`**xyz|**`, offset 0).
  */
 export const handleInlineBoundaryArrowRight: Command = (state, dispatch) => {
   const { selection, doc } = state
@@ -118,43 +425,40 @@ export const handleInlineBoundaryArrowRight: Command = (state, dispatch) => {
   const { from, $from } = selection
   if (!$from.parent.isTextblock) return false
 
+  const boundary = getInlineBoundaryAtPos(doc, from)
+  if (boundary) {
+    const offset = getEffectiveInlineBoundaryOffset(state, boundary)
+    if (offset < boundary.totalLen) {
+      const nextOffset = offset + 1
+      const nextMarks = computeMarksForBoundaryOffset(boundary, nextOffset)
+      if (dispatch) {
+        const tr = state.tr
+          .setStoredMarks(nextMarks)
+          .setMeta(INLINE_BOUNDARY_META, { pos: from, offset: nextOffset })
+        if (nextOffset === boundary.neutralOffset) {
+          tr.setMeta(INLINE_MARK_EXIT_META, true)
+        }
+        dispatch(tr)
+      }
+      return true
+    }
+  }
+
+  // Moving 1 character forward inside an active mark lands on its closing edge -> stay inside at offset 0 (`**xyz|**`)
   const active = getActiveInlineMarks(state).filter((m) => Boolean(MARK_SYNTAX[m.type.name]))
-  const afterMarks = getInlineMarksOfNode($from.nodeAfter)
-
-  // Case A: At the right edge of one or more active marks (not continuing onto nodeAfter) -> exit them
-  const exiting = active.filter((m) => !afterMarks.some((am) => am.eq(m)))
-  if (exiting.length > 0) {
-    const remaining = active.filter((m) => afterMarks.some((am) => am.eq(m)))
-    if (dispatch) {
-      const tr = state.tr.setStoredMarks(remaining).setMeta(INLINE_MARK_EXIT_META, true)
-      dispatch(tr)
-    }
-    return true
-  }
-
-  // Case B: Immediately before a mark not yet active -> step INSIDE its left edge (`|abc`)
-  const entering = afterMarks.filter((m) => !active.some((am) => am.eq(m)))
-  if (entering.length > 0) {
-    if (dispatch) {
-      dispatch(state.tr.setStoredMarks(afterMarks))
-    }
-    return true
-  }
-
-  // Case C: Moving 1 character forward inside an active mark lands on its right edge -> keep mark active at range.to (`abc|`)
   if (active.length > 0 && from < $from.end()) {
     const afterText = $from.nodeAfter?.isText ? $from.nodeAfter.text || '' : ''
     const firstCode = afterText.charCodeAt(0)
     const step = firstCode >= 0xd800 && firstCode <= 0xdbff && afterText.length >= 2 ? 2 : 1
     const nextPos = Math.min($from.end(), from + step)
-    const $next = doc.resolve(nextPos)
-    const nextAfterMarks = getInlineMarksOfNode($next.nodeAfter)
-    const wouldDropMark = active.some((m) => !nextAfterMarks.some((am) => am.eq(m)))
-    if (wouldDropMark) {
+    const nextBoundary = getInlineBoundaryAtPos(doc, nextPos)
+    if (nextBoundary && nextBoundary.segments.some((s) => s.side === 'close' && active.some((m) => m.eq(s.mark)))) {
+      const nextOffset = deriveOffsetFromStoredMarks(nextBoundary, active)
       if (dispatch) {
         const tr = state.tr
           .setSelection(TextSelection.create(doc, nextPos))
           .setStoredMarks(active)
+          .setMeta(INLINE_BOUNDARY_META, { pos: nextPos, offset: nextOffset })
           .scrollIntoView()
         dispatch(tr)
       }
@@ -166,10 +470,9 @@ export const handleInlineBoundaryArrowRight: Command = (state, dispatch) => {
 }
 
 /**
- * Typora-aligned ArrowLeft boundary command:
- * 1) Outside right edge of a mark (<code>abc</code>|) -> step INSIDE right edge (`abc|`).
- * 2) Inside left edge of an active mark (`|abc`) -> step OUTSIDE left edge (|<code>abc</code>).
- * 3) Stepping from second char inside a mark onto range.from (`a|bc` -> `|abc`) -> preserve active marks at range.from.
+ * Typora-aligned ArrowLeft character-by-character delimiter stepping:
+ * - Walks 1 delimiter character per keypress (`**xyz**|` -> `**xyz*|*` -> `**xyz|**`; `**|xyz**` -> `*|*xyz**` -> `|**xyz**`).
+ * - Walking from the second char inside a mark onto its left edge lands inside left edge (`**|xyz**`, offset = totalLen).
  */
 export const handleInlineBoundaryArrowLeft: Command = (state, dispatch) => {
   const { selection, doc } = state
@@ -177,43 +480,40 @@ export const handleInlineBoundaryArrowLeft: Command = (state, dispatch) => {
   const { from, $from } = selection
   if (!$from.parent.isTextblock) return false
 
+  const boundary = getInlineBoundaryAtPos(doc, from)
+  if (boundary) {
+    const offset = getEffectiveInlineBoundaryOffset(state, boundary)
+    if (offset > 0) {
+      const nextOffset = offset - 1
+      const nextMarks = computeMarksForBoundaryOffset(boundary, nextOffset)
+      if (dispatch) {
+        const tr = state.tr
+          .setStoredMarks(nextMarks)
+          .setMeta(INLINE_BOUNDARY_META, { pos: from, offset: nextOffset })
+        if (nextOffset === boundary.neutralOffset) {
+          tr.setMeta(INLINE_MARK_EXIT_META, true)
+        }
+        dispatch(tr)
+      }
+      return true
+    }
+  }
+
+  // Moving 1 character backward inside an active mark lands on its opening edge -> stay inside at opening end (`**|xyz**`)
   const active = getActiveInlineMarks(state).filter((m) => Boolean(MARK_SYNTAX[m.type.name]))
-  const beforeMarks = getInlineMarksOfNode($from.nodeBefore)
-
-  // Case A: At the left edge of one or more active marks (not continuing onto nodeBefore) -> exit them
-  const exiting = active.filter((m) => !beforeMarks.some((bm) => bm.eq(m)))
-  if (exiting.length > 0) {
-    const remaining = active.filter((m) => beforeMarks.some((bm) => bm.eq(m)))
-    if (dispatch) {
-      const tr = state.tr.setStoredMarks(remaining).setMeta(INLINE_MARK_EXIT_META, true)
-      dispatch(tr)
-    }
-    return true
-  }
-
-  // Case B: Immediately after a mark not yet active -> step INSIDE its right edge (`abc|`)
-  const entering = beforeMarks.filter((m) => !active.some((am) => am.eq(m)))
-  if (entering.length > 0) {
-    if (dispatch) {
-      dispatch(state.tr.setStoredMarks(beforeMarks))
-    }
-    return true
-  }
-
-  // Case C: Moving 1 character backward inside an active mark lands on its left edge -> keep mark active at range.from (`|abc`)
   if (active.length > 0 && from > $from.start()) {
     const beforeText = $from.nodeBefore?.isText ? $from.nodeBefore.text || '' : ''
     const lastCode = beforeText.charCodeAt(beforeText.length - 1)
     const step = lastCode >= 0xdc00 && lastCode <= 0xdfff && beforeText.length >= 2 ? 2 : 1
     const prevPos = Math.max($from.start(), from - step)
-    const $prev = doc.resolve(prevPos)
-    const prevBeforeMarks = getInlineMarksOfNode($prev.nodeBefore)
-    const wouldDropMark = active.some((m) => !prevBeforeMarks.some((bm) => bm.eq(m)))
-    if (wouldDropMark) {
+    const prevBoundary = getInlineBoundaryAtPos(doc, prevPos)
+    if (prevBoundary && prevBoundary.segments.some((s) => s.side === 'open' && active.some((m) => m.eq(s.mark)))) {
+      const prevOffset = deriveOffsetFromStoredMarks(prevBoundary, active)
       if (dispatch) {
         const tr = state.tr
           .setSelection(TextSelection.create(doc, prevPos))
           .setStoredMarks(active)
+          .setMeta(INLINE_BOUNDARY_META, { pos: prevPos, offset: prevOffset })
           .scrollIntoView()
         dispatch(tr)
       }
@@ -226,15 +526,47 @@ export const handleInlineBoundaryArrowLeft: Command = (state, dispatch) => {
 
 /**
  * Typora signature plugin:
- * 1) Reveals raw Markdown syntax delimiters (.md-meta + .md-expand) whenever cursor is INSIDE an inline mark.
- * 2) Cleanly keeps cursor OUTSIDE marks after InputRule completion or boundary exit (`c`|`), while preserving
- *    mark continuity when typing or backspacing inside a mark (`c|``).
- * 3) Supports typing closing delimiter (` / * / ~ / ^ / = ) at right boundary to exit smoothly.
+ * 1) Proximity-reveals raw Markdown syntax delimiters (.md-meta + .md-expand) immediately whenever
+ *    the cursor touches or enters any inline mark (`|**xyz**`, `**x|yz**`, `**xyz**|`).
+ * 2) Tracks exact sub-character caret position across multi-character delimiters (`**xyz**|` -> `**xyz*|*` -> `**xyz|**`)
+ *    and supports direct Backspace, Delete, mouse click, and character insertion right inside delimiters!
+ * 3) Cleanly keeps cursor OUTSIDE closing delimiter after InputRule completion (`**xyz**|`, `` `abc`| ``),
+ *    while preserving mark continuity when typing/backspacing inside a mark (`**xyz|**`).
  * 4) Optionally reveals heading prefix (e.g. "## ") when cursor enters a heading (expandSimpleBlock).
  * 5) Marks the active top-level block with .md-focus for Focus Mode.
  */
 export function createCursorRevealPlugin(getOptions: () => { expandSimpleBlock: boolean }): Plugin {
-  return new Plugin({
+  return new Plugin<InlineBoundaryPluginState | null>({
+    key: inlineBoundaryPluginKey,
+    state: {
+      init(_config, state) {
+        if (!state.selection.empty) return null
+        const b = getInlineBoundaryAtPos(state.doc, state.selection.from)
+        return b ? { pos: b.pos, offset: b.neutralOffset } : null
+      },
+      apply(tr, prev, _oldState, newState) {
+        if (!newState.selection.empty || !newState.selection.$from.parent.isTextblock) return null
+        const pos = newState.selection.from
+        const boundary = getInlineBoundaryAtPos(newState.doc, pos)
+        if (!boundary) return null
+
+        const explicit = tr.getMeta(INLINE_BOUNDARY_META) as InlineBoundaryPluginState | undefined
+        if (explicit && explicit.pos === pos) {
+          return { pos, offset: Math.max(0, Math.min(boundary.totalLen, explicit.offset)) }
+        }
+        if (tr.getMeta(INLINE_MARK_EXIT_META)) {
+          return { pos, offset: boundary.neutralOffset }
+        }
+        if (newState.storedMarks !== null) {
+          return { pos, offset: deriveOffsetFromStoredMarks(boundary, newState.storedMarks) }
+        }
+        if (prev && prev.pos === pos && !tr.docChanged) {
+          return { pos, offset: Math.max(0, Math.min(boundary.totalLen, prev.offset)) }
+        }
+        return { pos, offset: boundary.neutralOffset }
+      }
+    },
+
     appendTransaction(transactions, oldState, newState) {
       if (!oldState.selection.empty || !newState.selection.empty) return null
       if (newState.storedMarks !== null) return null
@@ -268,17 +600,33 @@ export function createCursorRevealPlugin(getOptions: () => { expandSimpleBlock: 
         const oldActive = getActiveInlineMarks(oldState)
         const persisted = beforeMarks.filter((m) => oldActive.some((om) => om.eq(m)))
         if (persisted.length > 0 && !sameMarkSet(persisted, currentMarks)) {
-          return newState.tr.setStoredMarks(persisted)
+          const nextBoundary = getInlineBoundaryAtPos(newState.doc, newPos)
+          const tr = newState.tr.setStoredMarks(persisted)
+          if (nextBoundary) {
+            tr.setMeta(INLINE_BOUNDARY_META, {
+              pos: newPos,
+              offset: deriveOffsetFromStoredMarks(nextBoundary, persisted)
+            })
+          }
+          return tr
         }
         return null
       }
 
-      // Backspacing inside or right at the end of a mark (e.g. `abc|` -> `ab|`)
+      // Backspacing inside or right at the end of a mark (e.g. `**abc|**` -> `**ab|**`)
       if (newPos < oldPos) {
         const oldBeforeMarks = getInlineMarksOfNode(oldState.selection.$from.nodeBefore)
         const shared = beforeMarks.filter((m) => oldBeforeMarks.some((om) => om.eq(m)))
         if (shared.length > 0 && !sameMarkSet(shared, currentMarks)) {
-          return newState.tr.setStoredMarks(shared)
+          const nextBoundary = getInlineBoundaryAtPos(newState.doc, newPos)
+          const tr = newState.tr.setStoredMarks(shared)
+          if (nextBoundary) {
+            tr.setMeta(INLINE_BOUNDARY_META, {
+              pos: newPos,
+              offset: deriveOffsetFromStoredMarks(nextBoundary, shared)
+            })
+          }
+          return tr
         }
       }
 
@@ -287,8 +635,27 @@ export function createCursorRevealPlugin(getOptions: () => { expandSimpleBlock: 
 
     props: {
       handleTextInput(view, from, to, text) {
-        if (from !== to || text.length !== 1) return false
+        if (from !== to || text.length === 0) return false
         const { state } = view
+
+        // 0. Typing while caret sits strictly INSIDE a multi-char delimiter (e.g. `**xyz*|*` or `*|*xyz**`)
+        // -> materialize the mark into raw editable Markdown with `text` inserted at exact offset!
+        const boundary = getInlineBoundaryAtPos(state.doc, from)
+        if (boundary) {
+          const offset = getEffectiveInlineBoundaryOffset(state, boundary)
+          const insideSeg = boundary.segments.find((s) => offset > s.segStart && offset < s.segEnd)
+          if (insideSeg) {
+            const { tr } = materializeMarkWithDelimiterEdit(state, insideSeg, {
+              kind: 'insert',
+              localIdx: offset - insideSeg.segStart,
+              text
+            })
+            view.dispatch(tr.scrollIntoView())
+            return true
+          }
+        }
+
+        if (text.length !== 1) return false
         const active = getActiveInlineMarks(state).filter((m) => Boolean(MARK_SYNTAX[m.type.name]))
         if (active.length === 0) return false
 
@@ -301,7 +668,6 @@ export function createCursorRevealPlugin(getOptions: () => { expandSimpleBlock: 
         for (const mark of endingHere) {
           const singleDelim = SINGLE_CHAR_CLOSE_DELIM[mark.type.name]
           if (singleDelim && text === singleDelim) {
-            // Do not hijack * if strong is also ending here and em is not sole mark
             if (mark.type.name === 'em' && endingHere.some((m) => m.type.name === 'strong')) continue
             if (mark.type.name === 'subscript' && endingHere.some((m) => m.type.name === 'strike')) continue
             const range = findMarkRange(state.doc, from, mark)
@@ -334,9 +700,40 @@ export function createCursorRevealPlugin(getOptions: () => { expandSimpleBlock: 
         return false
       },
 
+      handleDOMEvents: {
+        mousedown(view: EditorView, event: MouseEvent) {
+          if (event.button !== 0 || !view.editable) return false
+          const target = event.target as HTMLElement | null
+          const metaEl = target?.closest('.md-meta[data-meta-pos]') as HTMLElement | null
+          if (!metaEl || !view.dom.contains(metaEl)) return false
+
+          const pos = Number(metaEl.dataset.metaPos)
+          const segStart = Number(metaEl.dataset.metaSegStart)
+          const len = Number(metaEl.dataset.metaLen)
+          if (!Number.isFinite(pos) || !Number.isFinite(segStart) || !Number.isFinite(len)) return false
+
+          const boundary = getInlineBoundaryAtPos(view.state.doc, pos)
+          if (!boundary) return false
+
+          const rect = metaEl.getBoundingClientRect()
+          const frac = rect.width > 0 ? Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)) : 0.5
+          const targetOffset = Math.max(0, Math.min(boundary.totalLen, segStart + Math.round(frac * len)))
+          const nextMarks = computeMarksForBoundaryOffset(boundary, targetOffset)
+
+          event.preventDefault()
+          const tr = view.state.tr
+            .setSelection(TextSelection.create(view.state.doc, pos))
+            .setStoredMarks(nextMarks)
+            .setMeta(INLINE_BOUNDARY_META, { pos, offset: targetOffset })
+          view.dispatch(tr)
+          view.focus()
+          return true
+        }
+      },
+
       handleClick(view, pos, event) {
         const target = event.target as HTMLElement | null
-        if (!target) return false
+        if (!target || target.closest('.md-meta')) return false
         const markEl = target.closest(INLINE_MARK_TAG_SELECTOR) as HTMLElement | null
         if (!markEl || !view.dom.contains(markEl)) return false
 
@@ -354,12 +751,17 @@ export function createCursorRevealPlugin(getOptions: () => { expandSimpleBlock: 
           return false
         }
 
-        // If click on a short/boundary mark landed on its exact edge, enter the mark so syntax reveals
+        // If click genuinely inside a short mark landed on its inner edge, enter the mark cleanly
         const beforeMarks = getInlineMarksOfNode($pos.nodeBefore)
         const afterMarks = getInlineMarksOfNode($pos.nodeAfter)
         const targetMarks = beforeMarks.length > 0 ? beforeMarks : afterMarks
         if (targetMarks.length > 0) {
-          view.dispatch(state.tr.setStoredMarks(targetMarks))
+          const b = getInlineBoundaryAtPos(state.doc, pos)
+          const tr = state.tr.setStoredMarks(targetMarks)
+          if (b) {
+            tr.setMeta(INLINE_BOUNDARY_META, { pos, offset: deriveOffsetFromStoredMarks(b, targetMarks) })
+          }
+          view.dispatch(tr)
         }
         return false
       },
@@ -387,11 +789,74 @@ export function createCursorRevealPlugin(getOptions: () => { expandSimpleBlock: 
           )
         }
 
-        // 3. Cursor-inside reveal for inline Markdown marks (strictly active marks only!)
-        if (empty) {
+        // 3. Typora proximity-reveal for inline Markdown marks (active OR touching left/right boundary!)
+        if (empty && $from.parent.isTextblock) {
           const activeMarks = getActiveInlineMarks(state)
+          const beforeMarks = getInlineMarksOfNode($from.nodeBefore)
+          const afterMarks = getInlineMarksOfNode($from.nodeAfter)
+          const boundary = getInlineBoundaryAtPos(state.doc, from)
+          const curOffset = getEffectiveInlineBoundaryOffset(state, boundary)
+
+          // Collect all marks to expand (deduplicated by type + range)
+          const candidateMarks = sortInlineMarks([...activeMarks, ...beforeMarks, ...afterMarks])
           const seenMarks = new Set<string>()
-          for (const mark of activeMarks) {
+          const handledOpenBoundary = new Set<string>()
+          const handledCloseBoundary = new Set<string>()
+
+          // First emit exact split delimiter widgets right at `from` in left-to-right segment order
+          if (boundary) {
+            let lastBeforeIdx = -1
+            let firstAfterIdx = -1
+            const splitParts = boundary.segments.map((seg, idx) => {
+              const localSplit = Math.max(0, Math.min(seg.segText.length, curOffset - seg.segStart))
+              const leftPart = seg.segText.slice(0, localSplit)
+              const rightPart = seg.segText.slice(localSplit)
+              if (leftPart) lastBeforeIdx = idx
+              if (rightPart && firstAfterIdx === -1) firstAfterIdx = idx
+              return { seg, idx, leftPart, rightPart }
+            })
+
+            for (const { seg, idx, leftPart, rightPart } of splitParts) {
+              const cls = seg.side === 'open' ? 'md-before' : 'md-after'
+              if (seg.side === 'open') {
+                handledOpenBoundary.add(`${seg.mark.type.name}:${seg.range.from}:${seg.range.to}`)
+              } else {
+                handledCloseBoundary.add(`${seg.mark.type.name}:${seg.range.from}:${seg.range.to}`)
+              }
+              if (leftPart) {
+                decorations.push(
+                  Decoration.widget(
+                    from,
+                    () =>
+                      makeMetaWidget(leftPart, cls, {
+                        pos: from,
+                        segStart: seg.segStart,
+                        len: leftPart.length,
+                        caretBefore: idx === lastBeforeIdx
+                      }),
+                    { side: -100 + idx, marks: [], key: `meta-l-${from}-${idx}-${leftPart}` }
+                  )
+                )
+              }
+              if (rightPart) {
+                decorations.push(
+                  Decoration.widget(
+                    from,
+                    () =>
+                      makeMetaWidget(rightPart, cls, {
+                        pos: from,
+                        segStart: seg.segStart + leftPart.length,
+                        len: rightPart.length,
+                        caretAfter: idx === firstAfterIdx
+                      }),
+                    { side: 1 + idx, marks: [], key: `meta-r-${from}-${idx}-${rightPart}` }
+                  )
+                )
+              }
+            }
+          }
+
+          for (const mark of candidateMarks) {
             const formatter = MARK_SYNTAX[mark.type.name]
             if (!formatter) continue
             const range = findMarkRange(state.doc, from, mark)
@@ -402,19 +867,27 @@ export function createCursorRevealPlugin(getOptions: () => { expandSimpleBlock: 
               seenMarks.add(key)
 
               decorations.push(Decoration.inline(range.from, range.to, { class: 'md-expand' }))
-              decorations.push(
-                Decoration.widget(range.from, () => makeMetaWidget(openTok, 'md-before'), { side: -1 })
-              )
-              decorations.push(
-                Decoration.widget(range.to, () => makeMetaWidget(closeTok, 'md-after'), { side: 1 })
-              )
-            } else {
+              if (!handledOpenBoundary.has(key)) {
+                decorations.push(
+                  Decoration.widget(range.from, () => makeMetaWidget(openTok, 'md-before'), { side: -1, marks: [] })
+                )
+              }
+              if (!handledCloseBoundary.has(key)) {
+                decorations.push(
+                  Decoration.widget(range.to, () => makeMetaWidget(closeTok, 'md-after'), { side: 1, marks: [] })
+                )
+              }
+            } else if (activeMarks.some((m) => m.eq(mark))) {
               // Empty stored mark (e.g. right after pressing Ctrl+B / Ctrl+I before typing text)
               const key = `${mark.type.name}:empty:${from}`
               if (seenMarks.has(key)) continue
               seenMarks.add(key)
-              decorations.push(Decoration.widget(from, () => makeMetaWidget(openTok, 'md-before'), { side: -1 }))
-              decorations.push(Decoration.widget(from, () => makeMetaWidget(closeTok, 'md-after'), { side: 1 }))
+              decorations.push(
+                Decoration.widget(from, () => makeMetaWidget(openTok, 'md-before'), { side: -1, marks: [] })
+              )
+              decorations.push(
+                Decoration.widget(from, () => makeMetaWidget(closeTok, 'md-after'), { side: 1, marks: [] })
+              )
             }
           }
         }
@@ -822,7 +1295,7 @@ export function createCustomCaretPlugin(): Plugin {
       let composing = false
       let destroyed = false
       let rafId = 0
-      let lastPos = -1
+      let lastCursorKey = ''
       let blinkResetTimer = 0
 
       const hide = (): void => {
@@ -852,12 +1325,34 @@ export function createCustomCaretPlugin(): Plugin {
           return
         }
 
-        let coords: { left: number; right: number; top: number; bottom: number }
-        try {
-          coords = editorView.coordsAtPos(from)
-        } catch {
-          hide()
-          return
+        const boundaryState = inlineBoundaryPluginKey.getState(editorView.state)
+        let coords: { left: number; right: number; top: number; bottom: number } | null = null
+
+        // When positioned at an inline Markdown delimiter boundary (`**xyz**|`, `**xyz*|*`, `**xyz|**`, `|**xyz**`),
+        // anchor the custom caret precisely against the split .md-meta widget boundary for pixel-perfect stepping!
+        if (boundaryState && boundaryState.pos === from) {
+          const beforeMeta = editorView.dom.querySelector<HTMLElement>('.md-meta[data-md-caret-before="true"]')
+          const afterMeta = editorView.dom.querySelector<HTMLElement>('.md-meta[data-md-caret-after="true"]')
+          if (beforeMeta) {
+            const r = beforeMeta.getBoundingClientRect()
+            if (r.height > 0) {
+              coords = { left: r.right, right: r.right, top: r.top, bottom: r.bottom }
+            }
+          } else if (afterMeta) {
+            const r = afterMeta.getBoundingClientRect()
+            if (r.height > 0) {
+              coords = { left: r.left, right: r.left, top: r.top, bottom: r.bottom }
+            }
+          }
+        }
+
+        if (!coords) {
+          try {
+            coords = editorView.coordsAtPos(from)
+          } catch {
+            hide()
+            return
+          }
         }
 
         if (!Number.isFinite(coords.left) || !Number.isFinite(coords.top) || coords.bottom <= coords.top) {
@@ -876,8 +1371,9 @@ export function createCustomCaretPlugin(): Plugin {
         caretEl.style.height = `${Math.round(height)}px`
         caretEl.style.transform = `translate3d(${left}px, ${top}px, 0)`
 
-        if (from !== lastPos) {
-          lastPos = from
+        const cursorKey = `${from}:${boundaryState && boundaryState.pos === from ? boundaryState.offset : -1}`
+        if (cursorKey !== lastCursorKey) {
+          lastCursorKey = cursorKey
           caretEl.classList.remove('is-blinking')
           window.clearTimeout(blinkResetTimer)
           blinkResetTimer = window.setTimeout(() => {
@@ -898,7 +1394,7 @@ export function createCustomCaretPlugin(): Plugin {
       }
 
       const onFocus = (): void => {
-        lastPos = -1
+        lastCursorKey = ''
         scheduleSync()
       }
       const onBlur = (): void => {
@@ -910,7 +1406,7 @@ export function createCustomCaretPlugin(): Plugin {
       }
       const onCompositionEnd = (): void => {
         composing = false
-        lastPos = -1
+        lastCursorKey = ''
         scheduleSync()
       }
       const onResize = (): void => {

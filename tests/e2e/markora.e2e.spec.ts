@@ -360,11 +360,12 @@ test.describe('Markora Desktop E2E Verification', () => {
     await expect(page.locator('#write code').first()).toHaveText('abc')
     await expect(page.locator('#write p').first()).toHaveText('abc plain')
 
-    // Now test at exact end of line: `xyz` -> ArrowLeft enters `xyz|` -> type '1' -> ArrowRight exits to `xyz1`| -> type ' tail'
+    // Now test at exact end of line: `xyz` -> proximity immediately reveals `xyz`| (2 .md-meta),
+    // ArrowLeft enters `xyz|` -> type '1' -> ArrowRight exits to `xyz1`| -> type ' tail' (collapses .md-meta to 0!)
     await page.keyboard.press('Enter')
     await page.keyboard.type('`xyz`')
     await expect(page.locator('#write code').nth(1)).toHaveText('xyz')
-    await expect(page.locator('#write .md-meta')).toHaveCount(0)
+    await expect(page.locator('#write .md-meta')).toHaveCount(2)
 
     await page.keyboard.press('ArrowLeft')
     await expect(page.locator('#write .md-meta')).toHaveCount(2)
@@ -372,8 +373,9 @@ test.describe('Markora Desktop E2E Verification', () => {
     await expect(page.locator('#write code').nth(1)).toHaveText('xyz1')
 
     await page.keyboard.press('ArrowRight')
-    await expect(page.locator('#write .md-meta')).toHaveCount(0)
+    await expect(page.locator('#write .md-meta')).toHaveCount(2)
     await page.keyboard.type(' tail')
+    await expect(page.locator('#write .md-meta')).toHaveCount(0)
     await expect(page.locator('#write code').nth(1)).toHaveText('xyz1')
     await expect(page.locator('#write p').nth(1)).toHaveText('xyz1 tail')
 
@@ -1596,10 +1598,106 @@ test.describe('Markora Desktop E2E Verification', () => {
     await page.keyboard.type('(auto)')
     await page.keyboard.type(' (')
     await page.keyboard.press('Backspace') // deletes both `(` and `)`!
-    await page.keyboard.type("don't [Notelia](https://example.com)")
+    await page.keyboard.type("don't [Notelia](https://example.com) done")
     const lastP = page.locator('#write .ProseMirror > p').last()
-    await expect(lastP).toContainText("(auto) don't Notelia")
+    await expect(lastP).toContainText("(auto) don't Notelia done")
     await expect(lastP.locator('a[href="https://example.com"]')).toHaveText('Notelia')
+
+    expect(errors).toEqual([])
+    await app.close()
+  })
+
+  test('verifies Round 16: list Tab continuation indent, Ctrl+/ no-codeIndented round-trip, visual list plain-text copy, and Typora proximity-reveal editable inline delimiters', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'notelia-e2e-r16-'))
+    const userDataDir = path.join(tmpRoot, 'userdata')
+    fs.mkdirSync(userDataDir, { recursive: true })
+
+    const samplePath = path.join(tmpRoot, 'round16.md')
+    fs.writeFileSync(
+      samplePath,
+      [
+        '- 长亭主动威胁欺骗防御',
+        '',
+        '青藤万相主机安全',
+        '',
+        '- 奇安信终端安全管理系统',
+        '',
+        '## 独立段落区',
+        '',
+        '        独立缩进段落',
+        '',
+        '测试 **xyz** 和 `code` 以及 ==重点== 文本'
+      ].join('\n'),
+      'utf8'
+    )
+
+    const app = await electron.launch({
+      args: [path.resolve(process.cwd(), 'out/main/index.js'), samplePath],
+      env: {
+        ...process.env,
+        MARKORA_TEST_USER_DATA: userDataDir
+      }
+    })
+
+    const errors: string[] = []
+    const page = await app.firstWindow()
+    page.on('pageerror', (err) => errors.push(err.message))
+    await page.waitForSelector('#write .ProseMirror', { timeout: 15000 })
+
+    // 1. Standalone 8-space paragraph NEVER turns into a code block!
+    await expect(page.locator('#write .md-fences')).toHaveCount(0)
+    await expect(page.locator('#write .ProseMirror > p', { hasText: '独立缩进段落' })).toBeVisible()
+
+    // 2. Tab on `青藤万相主机安全` between two bullet lists -> aligns as continuation paragraph inside 1st <li> & merges lists!
+    const midPara = page.locator('#write .ProseMirror > p', { hasText: '青藤万相主机安全' })
+    await midPara.click()
+    await page.keyboard.press('Home')
+    await page.keyboard.press('Tab')
+    await expect(page.locator('#write ul')).toHaveCount(1)
+    await expect(page.locator('#write ul > li')).toHaveCount(2)
+    await expect(page.locator('#write ul > li').first().locator('p')).toHaveCount(2)
+    await expect(page.locator('#write ul > li').first().locator('p').nth(1)).toHaveText('青藤万相主机安全')
+
+    // 3. Ctrl+/ Source Mode round-trip -> ZERO code blocks created, continuation alignment & standalone indent preserved!
+    await page.keyboard.press('Control+/')
+    await expect(page.locator('#typora-source .cm-editor')).toBeVisible({ timeout: 5000 })
+    const sourceText = await page.locator('#typora-source .cm-content').textContent()
+    expect(sourceText).toContain('青藤万相主机安全')
+    await page.keyboard.press('Control+/')
+    await expect(page.locator('#write .ProseMirror')).toBeVisible({ timeout: 5000 })
+    await expect(page.locator('#write .md-fences')).toHaveCount(0)
+    await expect(page.locator('#write ul > li').first().locator('p').nth(1)).toHaveText('青藤万相主机安全')
+
+    // 4. Plain-text copy (Ctrl+A -> Ctrl+C) preserves rendered list bullets (`• `) & continuation alignment!
+    await page.locator('#write ul > li').first().locator('p').first().click()
+    await page.keyboard.press('Control+a')
+    await page.keyboard.press('Control+c')
+    await page.waitForTimeout(150)
+    const copiedPlain = await page.evaluate(() => window.markoraApi.system.readClipboard())
+    expect(copiedPlain.text).toContain('• 长亭主动威胁欺骗防御\n\n  青藤万相主机安全\n\n• 奇安信终端安全管理系统')
+
+    // 5. Proximity reveal + `**xyz**|` + Backspace deletes `*` -> `**xyz*|` + typing `*` restores bold!
+    const fmtPara = page.locator('#write .ProseMirror > p', { hasText: '测试' })
+    await fmtPara.click()
+    await page.keyboard.press('Home')
+    // Move right 3 chars (`测`, `试`, ` `) -> immediately touches left edge `|**xyz**` and reveals `.md-meta`!
+    await page.keyboard.press('ArrowRight')
+    await page.keyboard.press('ArrowRight')
+    await page.keyboard.press('ArrowRight')
+    await expect(page.locator('#write .md-meta')).toHaveCount(2)
+    // Walk character-by-character across `**` (2 steps), `xyz` (3 steps), `**` (2 steps) -> lands at `**xyz**|`!
+    for (let i = 0; i < 7; i++) {
+      await page.keyboard.press('ArrowRight')
+    }
+    await expect(page.locator('#write .md-meta')).toHaveCount(2)
+    // Backspace at `**xyz**|` deletes the closing `*` and unwraps bold into raw editable `**xyz*`!
+    await page.keyboard.press('Backspace')
+    await expect(page.locator('#write strong')).toHaveCount(0)
+    await expect(fmtPara).toContainText('**xyz*')
+    // Re-typing `*` immediately converts `**xyz**` back into bold!
+    await page.keyboard.type('*')
+    await expect(page.locator('#write strong')).toHaveText('xyz')
+    await expect(page.locator('#write .md-meta')).toHaveCount(2)
 
     expect(errors).toEqual([])
     await app.close()

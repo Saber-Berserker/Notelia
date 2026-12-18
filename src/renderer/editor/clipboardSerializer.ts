@@ -32,7 +32,54 @@ function inlineToPlainText(parent: PMNode): string {
   return out
 }
 
-function blockToPlainText(node: PMNode): string {
+const BULLET_PLAIN_MARKERS = ['• ', '◦ ', '▪ ']
+
+function formatListItemPlainText(item: PMNode, marker: string, indent: string, listDepth: number): string {
+  const contIndent = `${indent}${' '.repeat(marker.length)}`
+  const parts: Array<{ text: string; isNestedList: boolean }> = []
+
+  item.forEach((child, _off, idx) => {
+    const isNestedList =
+      child.type.name === 'bullet_list' || child.type.name === 'ordered_list' || child.type.name === 'task_list'
+    if (idx === 0) {
+      const raw = blockToPlainText(child, '', listDepth)
+      const lines = raw.split('\n')
+      const formatted = lines.map((line, li) => (li === 0 ? `${indent}${marker}${line}` : `${contIndent}${line}`)).join('\n')
+      parts.push({ text: formatted, isNestedList: false })
+    } else if (isNestedList) {
+      parts.push({ text: blockToPlainText(child, `${indent}  `, listDepth + 1), isNestedList: true })
+    } else {
+      const raw = blockToPlainText(child, '', listDepth)
+      const formatted = raw
+        .split('\n')
+        .map((line) => (line ? `${contIndent}${line}` : ''))
+        .join('\n')
+      parts.push({ text: formatted, isNestedList: false })
+    }
+  })
+
+  if (parts.length === 0) return `${indent}${marker}`.trimEnd()
+  let out = parts[0].text
+  for (let i = 1; i < parts.length; i++) {
+    out += (parts[i].isNestedList ? '\n' : '\n\n') + parts[i].text
+  }
+  return out
+}
+
+function isLoosePlainList(listNode: PMNode): boolean {
+  let loose = false
+  listNode.forEach((item) => {
+    for (let i = 1; i < item.childCount; i++) {
+      const t = item.child(i).type.name
+      if (t !== 'bullet_list' && t !== 'ordered_list' && t !== 'task_list') {
+        loose = true
+      }
+    }
+  })
+  return loose
+}
+
+function blockToPlainText(node: PMNode, indent = '', listDepth = 0): string {
   switch (node.type.name) {
     case 'paragraph':
     case 'heading':
@@ -49,19 +96,36 @@ function blockToPlainText(node: PMNode): string {
       return '[toc]'
     case 'horizontal_rule':
       return '---'
-    case 'bullet_list':
-    case 'ordered_list':
+    case 'bullet_list': {
+      const marker = BULLET_PLAIN_MARKERS[Math.min(listDepth, BULLET_PLAIN_MARKERS.length - 1)]
+      const items: string[] = []
+      node.forEach((item) => items.push(formatListItemPlainText(item, marker, indent, listDepth)))
+      return items.join(isLoosePlainList(node) ? '\n\n' : '\n')
+    }
+    case 'ordered_list': {
+      const start = Number(node.attrs.order || 1)
+      const items: string[] = []
+      node.forEach((item, _off, idx) =>
+        items.push(formatListItemPlainText(item, `${start + idx}. `, indent, listDepth))
+      )
+      return items.join(isLoosePlainList(node) ? '\n\n' : '\n')
+    }
     case 'task_list': {
       const items: string[] = []
-      node.forEach((item) => items.push(blockToPlainText(item)))
-      return items.join('\n')
+      node.forEach((item) => {
+        const marker = item.attrs.checked ? '☑ ' : '☐ '
+        items.push(formatListItemPlainText(item, marker, indent, listDepth))
+      })
+      return items.join(isLoosePlainList(node) ? '\n\n' : '\n')
     }
     case 'list_item':
+      return formatListItemPlainText(node, BULLET_PLAIN_MARKERS[Math.min(listDepth, BULLET_PLAIN_MARKERS.length - 1)], indent, listDepth)
     case 'task_item':
+      return formatListItemPlainText(node, node.attrs.checked ? '☑ ' : '☐ ', indent, listDepth)
     case 'blockquote':
     case 'alert_block': {
       const children: string[] = []
-      node.forEach((child) => children.push(blockToPlainText(child)))
+      node.forEach((child) => children.push(blockToPlainText(child, indent, listDepth)))
       return children.join('\n')
     }
     case 'table': {
@@ -317,14 +381,16 @@ export function buildCurrentBlockClipboardPayload(
   const target = resolveCurrentBlockTarget(state)
   if (!target) return null
 
-  const slice = new Slice(Fragment.from(target.node), 0, 0)
+  const plainRoot =
+    target.node.type === markoraSchema.nodes.list_item && typeof target.orderedListOrder === 'number'
+      ? markoraSchema.nodes.ordered_list.create({ order: target.orderedListOrder }, [target.node])
+      : target.node
+  const slice = new Slice(Fragment.from(plainRoot), 0, 0)
   const plainText = sliceToPlainText(slice)
-  const html = sliceToCleanHtml(slice)
+  const html = sliceToCleanHtml(new Slice(Fragment.from(target.node), 0, 0))
   let tempDoc: PMNode
   if (target.node.type === markoraSchema.nodes.list_item && typeof target.orderedListOrder === 'number') {
-    tempDoc = markoraSchema.nodes.doc.create(null, [
-      markoraSchema.nodes.ordered_list.create({ order: target.orderedListOrder }, [target.node])
-    ])
+    tempDoc = markoraSchema.nodes.doc.create(null, [plainRoot])
   } else {
     tempDoc = coerceFragmentToDoc(Fragment.from(target.node))
   }

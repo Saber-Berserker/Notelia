@@ -79,6 +79,17 @@ content.is-source-mode {
   outline: none;
   min-height: 60vh;
   caret-color: var(--primary-color);
+  white-space: pre-wrap;
+  tab-size: 4;
+}
+
+#write .md-image-gui-panel,
+#write .md-image-md-bar,
+#write .md-alert-header,
+#write .table-floating-toolbar,
+#write .md-toc,
+#write .md-rawblock-panel {
+  white-space: normal;
 }
 
 #write .ProseMirror.markora-custom-caret-active {

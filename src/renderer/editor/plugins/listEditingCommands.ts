@@ -233,7 +233,7 @@ function liftContinuationParagraphOutOfList(
   }
 
   const tr = state.tr.replaceWith(listFrom, listTo, replacement)
-  tr.setSelection(TextSelection.create(tr.doc, listFrom + liftedParaOffset + 1))
+  tr.setSelection(TextSelection.create(tr.doc, listFrom + liftedParaOffset + 1 + $from.parentOffset))
   dispatch(tr.scrollIntoView())
   return true
 }
@@ -453,4 +453,90 @@ export function handleListFirstItemTabNoop(state: EditorState): boolean {
   const itemDepth = $from.depth - 1
   if (!isListItemNodeType($from.node(itemDepth).type)) return false
   return $from.index(itemDepth) === 0
+}
+
+/**
+ * Typora `UserOp.moreIndent` parity for paragraphs immediately after a list:
+ * Pressing Tab on a plain paragraph right after a list (`- item1`, plain para, `- item2`)
+ * indents that paragraph into the preceding list item as an aligned continuation paragraph,
+ * and seamlessly merges a following list of the same type back into one unified list!
+ */
+export function handleParagraphIndentIntoListCommand(
+  state: EditorState,
+  dispatch?: (tr: Transaction) => void
+): boolean {
+  const { selection } = state
+  if (!selection.empty) return false
+  const { $from } = selection
+  if ($from.parent.type !== markoraSchema.nodes.paragraph) return false
+
+  const blockDepth = $from.depth
+  const parentDepth = blockDepth - 1
+  const parentNode = $from.node(parentDepth)
+  const blockIdx = $from.index(parentDepth)
+  if (blockIdx <= 0) return false
+
+  const prevSibling = parentNode.child(blockIdx - 1)
+  if (!isListNodeType(prevSibling.type) || prevSibling.childCount === 0) return false
+
+  if (!dispatch) return true
+
+  const curPara = $from.parent
+  const curParaFrom = $from.before(blockDepth)
+  const curParaTo = $from.after(blockDepth)
+  const prevListPos = curParaFrom - prevSibling.nodeSize
+  const relOffset = $from.parentOffset
+
+  // Rebuild prevSibling with `curPara` appended to its last list_item / task_item
+  const mergedItems: PMNode[] = []
+  let prefixSize = 1 // opening token of prevSibling list
+  for (let i = 0; i < prevSibling.childCount - 1; i++) {
+    const it = prevSibling.child(i)
+    mergedItems.push(it)
+    prefixSize += it.nodeSize
+  }
+
+  const lastItem = prevSibling.lastChild!
+  const lastItemChildren: PMNode[] = []
+  lastItem.forEach((c) => lastItemChildren.push(c))
+  lastItemChildren.push(curPara)
+  const updatedLastItem = lastItem.type.create(lastItem.attrs, lastItemChildren)
+  mergedItems.push(updatedLastItem)
+
+  // Exact cursor pos inside the newly appended `curPara`
+  const nextCursorPos = prevListPos + prefixSize + 1 + lastItem.content.size + 1 + relOffset
+
+  // If the immediately following sibling is a list of the SAME type, merge it seamlessly!
+  let replaceTo = curParaTo
+  if (blockIdx + 1 < parentNode.childCount) {
+    const nextSibling = parentNode.child(blockIdx + 1)
+    if (nextSibling.type === prevSibling.type) {
+      nextSibling.forEach((it) => mergedItems.push(it))
+      replaceTo = curParaTo + nextSibling.nodeSize
+    }
+  }
+
+  const mergedList = prevSibling.type.create(prevSibling.attrs, mergedItems)
+  const tr = state.tr.replaceWith(prevListPos, replaceTo, mergedList)
+  tr.setSelection(TextSelection.create(tr.doc, Math.min(nextCursorPos, tr.doc.content.size)))
+  dispatch(tr.scrollIntoView())
+  return true
+}
+
+/**
+ * Typora `UserOp.lessIndent` parity for Shift+Tab inside an indented continuation paragraph:
+ * lifts the continuation paragraph cleanly back out of the list item to a flush-left paragraph.
+ */
+export function handleContinuationParagraphOutdentCommand(
+  state: EditorState,
+  dispatch?: (tr: Transaction) => void
+): boolean {
+  const { selection } = state
+  if (!selection.empty) return false
+  const { $from } = selection
+  if ($from.depth < 3 || $from.parent.type !== markoraSchema.nodes.paragraph) return false
+  const itemDepth = $from.depth - 1
+  if (!isListItemNodeType($from.node(itemDepth).type)) return false
+  if ($from.index(itemDepth) < 1) return false
+  return liftContinuationParagraphOutOfList(state, dispatch)
 }

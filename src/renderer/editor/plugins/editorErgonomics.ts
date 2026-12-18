@@ -4,7 +4,7 @@ import type { EditorView } from 'prosemirror-view'
 import type { AppSettings } from '@shared/types'
 import { markoraSchema } from '../schema'
 import { parseMarkdownToDoc, type MarkdownParseOptions } from '../markdown/parser'
-import { INLINE_MARK_EXIT_META } from './cursorRevealPlugin'
+import { INLINE_MARK_EXIT_META, isCursorStrictlyInsideInlineDelimiter } from './cursorRevealPlugin'
 
 /**
  * H1 (Typora habit): Pressing Backspace at offset 0 of a heading downgrades it to a normal
@@ -143,7 +143,8 @@ function tryConvertPairedInlineMark(
   state: EditorState,
   from: number,
   typedChar: string,
-  settings: AppSettings
+  settings: AppSettings,
+  consumeNextChar = true
 ): Transaction | null {
   const $from = state.doc.resolve(from)
   const parentStart = $from.start()
@@ -175,7 +176,7 @@ function tryConvertPairedInlineMark(
     if (d === '`' && inner.includes('`')) continue
 
     const replaceFrom = parentStart + openIdx
-    const replaceTo = from + 1 // also consume the auto-inserted closing char right after `from`
+    const replaceTo = consumeNextChar ? from + 1 : from
     const outerMarks = state.doc.resolve(replaceFrom).marks()
     const appliedMarks = rule.markType.create().addToSet(outerMarks)
     const tr = state.tr
@@ -201,6 +202,7 @@ export function createAutoPairPlugin(getSettings: () => AppSettings): Plugin {
       handleTextInput(view, from, to, text) {
         if (text.length !== 1) return false
         const { state } = view
+        if (from === to && isCursorStrictlyInsideInlineDelimiter(state)) return false
         const $from = state.doc.resolve(from)
         if ($from.parent.type.spec.code) return false
 
@@ -267,6 +269,12 @@ export function createAutoPairPlugin(getSettings: () => AppSettings): Plugin {
               view.dispatch(state.tr.setSelection(TextSelection.create(state.doc, from + 1)))
               return true
             }
+            // Completing an unclosed `==text=` (e.g. after Backspacing a closing `=`) -> re-render immediately!
+            const closingExisting = tryConvertPairedInlineMark(state, from, '=', s, false)
+            if (closingExisting) {
+              view.dispatch(closingExisting)
+              return true
+            }
             // User typed 2nd `=` right after a single `=` (not preceded by `==`) -> `==|==`
             if (prevChar === '=' && (rel < 2 || parentText[rel - 2] !== '=') && ALLOW_AFTER_RE.test(nextChar)) {
               const tr = state.tr.insertText('===', from, from)
@@ -292,6 +300,12 @@ export function createAutoPairPlugin(getSettings: () => AppSettings): Plugin {
                 return true
               }
               view.dispatch(state.tr.setSelection(TextSelection.create(state.doc, from + 1)))
+              return true
+            }
+            // Completing an unclosed `` `中文 `` (e.g. after Backspacing closing `` ` ``) -> convert immediately!
+            const closingExisting = tryConvertPairedInlineMark(state, from, '`', s, false)
+            if (closingExisting) {
+              view.dispatch(closingExisting)
               return true
             }
             // Do not auto-pair a 3rd backtick in ```` ``` ```` or right after a word char
@@ -322,6 +336,12 @@ export function createAutoPairPlugin(getSettings: () => AppSettings): Plugin {
               }
               // Skip 1st closing `*` of `**bold|**` -> `**bold*|*`
               view.dispatch(state.tr.setSelection(TextSelection.create(state.doc, from + 1)))
+              return true
+            }
+            // Completing an unclosed `**text*` or `*text` -> convert immediately instead of opening a new pair!
+            const closingExisting = tryConvertPairedInlineMark(state, from, '*', s, false)
+            if (closingExisting) {
+              view.dispatch(closingExisting)
               return true
             }
             if (prevChar === '*' || WORD_CHAR_RE.test(prevChar) || !ALLOW_AFTER_RE.test(nextChar)) {
@@ -357,6 +377,12 @@ export function createAutoPairPlugin(getSettings: () => AppSettings): Plugin {
                 return true
               }
               view.dispatch(state.tr.setSelection(TextSelection.create(state.doc, from + 1)))
+              return true
+            }
+            // Completing an unclosed `~~text~` or `~sub` -> convert immediately instead of opening a new pair!
+            const closingExisting = tryConvertPairedInlineMark(state, from, '~', s, false)
+            if (closingExisting) {
+              view.dispatch(closingExisting)
               return true
             }
             // If enableSubscript is OFF, auto-pair only on 2nd `~` (`~~` -> `~~|~~`)

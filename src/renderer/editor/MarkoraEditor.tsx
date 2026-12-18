@@ -33,6 +33,8 @@ import {
   EPHEMERAL_NO_DIRTY_META,
   handleInlineBoundaryArrowLeft,
   handleInlineBoundaryArrowRight,
+  handleInlineDelimiterBackspaceCommand,
+  handleInlineDelimiterDeleteCommand,
   searchPluginKey,
   trailingEmptyLinePluginKey
 } from './plugins/cursorRevealPlugin'
@@ -43,10 +45,12 @@ import {
   createMarkdownBlockEnterCommand
 } from './plugins/inputRules'
 import {
+  handleContinuationParagraphOutdentCommand,
   handleListBackspaceCommand,
   handleListDeleteCommand,
   handleListEnterCommand,
-  handleListFirstItemTabNoop
+  handleListFirstItemTabNoop,
+  handleParagraphIndentIntoListCommand
 } from './plugins/listEditingCommands'
 import {
   createAutoPairBackspaceCommand,
@@ -359,17 +363,24 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
             handleListEnterCommand
           ),
           Backspace: chainCommands(
+            handleInlineDelimiterBackspaceCommand,
             createAutoPairBackspaceCommand(() => settingsRef.current),
             createAlertBlockBackspaceCommand(),
             handleHeadingStartBackspaceCommand,
             handleListBackspaceCommand
           ),
-          Delete: handleListDeleteCommand,
-          Tab: chainCommands(goToNextCell(1), indentList(), handleListFirstItemTabNoop, (st, disp) => {
-            if (disp) disp(st.tr.insertText(' '.repeat(settingsRef.current.indentSize || 2)))
-            return true
-          }),
-          'Shift-Tab': chainCommands(goToNextCell(-1), outdentList()),
+          Delete: chainCommands(handleInlineDelimiterDeleteCommand, handleListDeleteCommand),
+          Tab: chainCommands(
+            goToNextCell(1),
+            indentList(),
+            handleParagraphIndentIntoListCommand,
+            handleListFirstItemTabNoop,
+            (st, disp) => {
+              if (disp) disp(st.tr.insertText(' '.repeat(settingsRef.current.indentSize || 2)))
+              return true
+            }
+          ),
+          'Shift-Tab': chainCommands(goToNextCell(-1), handleContinuationParagraphOutdentCommand, outdentList()),
           'Mod-Enter': chainCommands(
             (st, disp) => (isInTable(st) ? tableCommands.addRowAfter(st, disp) : false),
             createAlertBlockExitAfterCommand()

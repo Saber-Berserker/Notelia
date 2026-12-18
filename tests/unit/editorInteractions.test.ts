@@ -8,8 +8,12 @@ import {
   createTrailingEmptyLinePlugin,
   EPHEMERAL_NO_DIRTY_META,
   findNearestTextblockRectForGapClick,
+  getEffectiveInlineBoundaryOffset,
+  getInlineBoundaryAtPos,
   handleInlineBoundaryArrowLeft,
   handleInlineBoundaryArrowRight,
+  handleInlineDelimiterBackspaceCommand,
+  handleInlineDelimiterDeleteCommand,
   INLINE_MARK_EXIT_META,
   LINE_GAP_DRAG_THRESHOLD_PX,
   shouldStartLineGapDrag,
@@ -21,10 +25,12 @@ import {
   createMarkdownBlockEnterCommand
 } from '@renderer/editor/plugins/inputRules'
 import {
+  handleContinuationParagraphOutdentCommand,
   handleListBackspaceCommand,
   handleListDeleteCommand,
   handleListEnterCommand,
-  handleListFirstItemTabNoop
+  handleListFirstItemTabNoop,
+  handleParagraphIndentIntoListCommand
 } from '@renderer/editor/plugins/listEditingCommands'
 import {
   createAutoPairBackspaceCommand,
@@ -143,27 +149,43 @@ describe('Inline Syntax Bidirectional Cursor Boundary (Typora 1:1)', () => {
     expect(state.doc.firstChild?.child(1).marks).toHaveLength(0)
   })
 
-  it('steps smoothly into and out of left boundary of bold mark via ArrowRight/ArrowLeft', () => {
+  it('steps smoothly character-by-character across left boundary of bold mark (|**hi** -> *|*hi** -> **|hi**) via ArrowRight/ArrowLeft', () => {
     const boldNode = markoraSchema.text('hi', [markoraSchema.marks.strong.create()])
     const doc = markoraSchema.nodes.doc.create(null, [markoraSchema.nodes.paragraph.create(null, [boldNode])])
     let state = createTestState(doc)
 
-    // At pos = 1 (left edge of **hi**), outside by default
+    // At pos = 1 (left edge of **hi**), outside by default (|**hi**, offset 0)
     state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, 1)))
     expect(state.selection.$from.marks()).toHaveLength(0)
+    expect(getEffectiveInlineBoundaryOffset(state, getInlineBoundaryAtPos(state.doc, 1))).toBe(0)
 
-    // ArrowRight steps INSIDE left edge (**|hi**)
+    // 1st ArrowRight -> mid opening delimiter (*|*hi**, offset 1)
     handleInlineBoundaryArrowRight(state, (tr) => {
       state = state.apply(tr)
     })
     expect(state.selection.from).toBe(1)
+    expect(getEffectiveInlineBoundaryOffset(state, getInlineBoundaryAtPos(state.doc, 1))).toBe(1)
+
+    // 2nd ArrowRight -> INSIDE left edge (**|hi**, offset 2, storedMarks=[strong])
+    handleInlineBoundaryArrowRight(state, (tr) => {
+      state = state.apply(tr)
+    })
+    expect(state.selection.from).toBe(1)
+    expect(getEffectiveInlineBoundaryOffset(state, getInlineBoundaryAtPos(state.doc, 1))).toBe(2)
     expect(state.storedMarks?.map((m) => m.type.name)).toEqual(['strong'])
 
-    // ArrowLeft steps back OUTSIDE left edge (|**hi**)
+    // 1st ArrowLeft -> mid opening delimiter (*|*hi**, offset 1)
+    handleInlineBoundaryArrowLeft(state, (tr) => {
+      state = state.apply(tr)
+    })
+    expect(getEffectiveInlineBoundaryOffset(state, getInlineBoundaryAtPos(state.doc, 1))).toBe(1)
+
+    // 2nd ArrowLeft -> back OUTSIDE left edge (|**hi**, offset 0)
     handleInlineBoundaryArrowLeft(state, (tr) => {
       state = state.apply(tr)
     })
     expect(state.selection.from).toBe(1)
+    expect(getEffectiveInlineBoundaryOffset(state, getInlineBoundaryAtPos(state.doc, 1))).toBe(0)
     expect(state.storedMarks).toEqual([])
   })
 
@@ -526,17 +548,24 @@ describe('Source Mode Bidirectional Cursor Sync, Image Alignment/Alt, Auto-Save 
     ])
     let state = EditorState.create({
       doc: hlDoc,
-      selection: TextSelection.create(hlDoc, 3)
+      selection: TextSelection.create(hlDoc, 3),
+      plugins: [createCursorRevealPlugin(() => ({ expandSimpleBlock: false }))]
     })
     expect(state.selection.$from.marks()).toHaveLength(0)
 
-    // ArrowLeft enters highlight
+    // ArrowLeft steps char-by-char across closing `==` (`==重点==|` -> `==重点=|=` -> `==重点|==`)
+    handleInlineBoundaryArrowLeft(state, (tr) => {
+      state = state.apply(tr)
+    })
     handleInlineBoundaryArrowLeft(state, (tr) => {
       state = state.apply(tr)
     })
     expect(state.storedMarks?.some((m) => m.type === markoraSchema.marks.highlight)).toBe(true)
 
-    // ArrowRight exits highlight back outside
+    // ArrowRight steps char-by-char back outside closing `==` (`==重点|==` -> `==重点=|=` -> `==重点==|`)
+    handleInlineBoundaryArrowRight(state, (tr) => {
+      state = state.apply(tr)
+    })
     handleInlineBoundaryArrowRight(state, (tr) => {
       state = state.apply(tr)
     })
@@ -1186,5 +1215,185 @@ describe('Round 15 Writing Habits Ergonomics (H1–H6)', () => {
     ).toBe(true)
     expect(state.doc.child(0).type.name).toBe('paragraph')
     expect(state.doc.child(0).textContent).toBe('buy milk')
+  })
+})
+
+describe('Round 16: List Tab Continuation, No-CodeIndented Round-Trip, Visual List Copy & Typora Editable Inline Delimiters', () => {
+  it('indents a plain paragraph between list items into an aligned continuation paragraph on Tab (merging lists) and outdents on Shift+Tab', () => {
+    const doc = markoraSchema.nodes.doc.create(null, [
+      markoraSchema.nodes.bullet_list.create(null, [
+        markoraSchema.nodes.list_item.create(null, [
+          markoraSchema.nodes.paragraph.create(null, [markoraSchema.text('长亭主动威胁欺骗防御')])
+        ])
+      ]),
+      markoraSchema.nodes.paragraph.create(null, [markoraSchema.text('青藤万相主机安全')]),
+      markoraSchema.nodes.bullet_list.create(null, [
+        markoraSchema.nodes.list_item.create(null, [
+          markoraSchema.nodes.paragraph.create(null, [markoraSchema.text('奇安信终端安全管理系统')])
+        ])
+      ])
+    ])
+
+    let state = EditorState.create({ doc })
+    const midParaStart = doc.child(0).nodeSize + 1
+    state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, midParaStart)))
+
+    // Tab -> moves `青藤万相主机安全` into item 1 AND merges item 2 back into one unified bullet_list!
+    expect(
+      handleParagraphIndentIntoListCommand(state, (tr) => {
+        state = state.apply(tr)
+      })
+    ).toBe(true)
+    expect(state.doc.childCount).toBe(1)
+    expect(state.doc.child(0).type.name).toBe('bullet_list')
+    expect(state.doc.child(0).childCount).toBe(2)
+    expect(state.doc.child(0).child(0).childCount).toBe(2)
+    expect(state.doc.child(0).child(0).child(1).textContent).toBe('青藤万相主机安全')
+    expect(serializeDocToMarkdown(state.doc)).toBe(
+      '- 长亭主动威胁欺骗防御\n\n  青藤万相主机安全\n- 奇安信终端安全管理系统'
+    )
+
+    // Shift+Tab -> lifts continuation paragraph cleanly back out to a flush-left paragraph between two lists!
+    expect(
+      handleContinuationParagraphOutdentCommand(state, (tr) => {
+        state = state.apply(tr)
+      })
+    ).toBe(true)
+    expect(state.doc.childCount).toBe(3)
+    expect(state.doc.child(1).type.name).toBe('paragraph')
+    expect(state.doc.child(1).textContent).toBe('青藤万相主机安全')
+  })
+
+  it('never parses 4+ leading spaces as indented code blocks on Markdown round-trip while preserving standalone indent and fenced code blocks', () => {
+    const md = [
+      '- 长亭主动威胁欺骗防御',
+      '',
+      '                青藤万相主机安全',
+      '',
+      '- 奇安信终端安全管理系统',
+      '',
+      '# 标题',
+      '',
+      '        独立缩进段落',
+      '',
+      '```js',
+      'const x = 1',
+      '```'
+    ].join('\n')
+
+    const doc = parseMarkdownToDoc(md)
+    const codeBlocks: string[] = []
+    doc.descendants((n) => {
+      if (n.type.name === 'code_block') codeBlocks.push(n.textContent)
+    })
+    expect(codeBlocks).toEqual(['const x = 1'])
+
+    // Standalone indented paragraph preserves its 8 leading spaces cleanly across round-trip!
+    let foundIndented = false
+    doc.descendants((n) => {
+      if (n.type.name === 'paragraph' && n.textContent === '        独立缩进段落') {
+        foundIndented = true
+      }
+    })
+    expect(foundIndented).toBe(true)
+    const rt = parseMarkdownToDoc(serializeDocToMarkdown(doc))
+    let rtCodeCount = 0
+    rt.descendants((n) => {
+      if (n.type.name === 'code_block') rtCodeCount += 1
+    })
+    expect(rtCodeCount).toBe(1)
+  })
+
+  it('preserves rendered-style list markers (•, ◦, 1., ☐, ☑) and continuation alignment in plain-text copy', () => {
+    const md = '- 长亭主动威胁欺骗防御\n\n  青藤万相主机安全\n\n- 奇安信终端安全管理系统\n\n1. 第一步\n2. 第二步\n\n- [ ] 待办\n- [x] 已完成'
+    const doc = parseMarkdownToDoc(md)
+    const state = EditorState.create({ doc, selection: new AllSelection(doc) })
+
+    const plainPayload = buildClipboardPayload(state, { copyMarkdownByDefault: false })
+    expect(plainPayload.text).toContain('• 长亭主动威胁欺骗防御\n\n  青藤万相主机安全\n\n• 奇安信终端安全管理系统')
+    expect(plainPayload.text).toContain('1. 第一步\n2. 第二步')
+    expect(plainPayload.text).toContain('☐ 待办\n☑ 已完成')
+
+    const mdPayload = buildClipboardPayload(state, { copyMarkdownByDefault: true })
+    expect(mdPayload.text).toContain('- 长亭主动威胁欺骗防御\n\n  青藤万相主机安全')
+    expect(mdPayload.text).toContain('- [ ] 待办\n- [x] 已完成')
+  })
+
+  it('supports Typora proximity reveal, character-by-character delimiter stepping, and Backspace/Delete editing of **, *, `, ==, ~~, and [link](url)', () => {
+    const plugin = createCursorRevealPlugin(() => ({ expandSimpleBlock: false }))
+    const doc = parseMarkdownToDoc('前 **xyz** 后')
+    let state = EditorState.create({ doc, plugins: [plugin] })
+
+    // Pos 6 is right edge of `**xyz**` (after 'z'): immediately reveals at offset 2 (`**xyz**|`)!
+    state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, 6)))
+    const bRight = getInlineBoundaryAtPos(state.doc, 6)
+    expect(bRight?.totalLen).toBe(2)
+    expect(getEffectiveInlineBoundaryOffset(state, bRight)).toBe(2)
+
+    // Decorations immediately include `.md-expand` and `.md-meta` without needing an ArrowLeft press!
+    const decos = plugin.props.decorations?.call(plugin, state)
+    expect(decos instanceof DecorationSet && decos.find().length).toBeGreaterThanOrEqual(3)
+
+    // Backspace at `**xyz**|` deletes 2nd `*` -> unwraps bold to raw editable `前 **xyz*| 后`!
+    let afterBs = state
+    expect(
+      handleInlineDelimiterBackspaceCommand(afterBs, (tr) => {
+        afterBs = afterBs.apply(tr)
+      })
+    ).toBe(true)
+    expect(afterBs.doc.firstChild?.textContent).toBe('前 **xyz* 后')
+    expect(afterBs.selection.from).toBe(9) // right after `前 **xyz*`
+
+    // Stepping ArrowLeft once from `**xyz**|` -> `**xyz*|*` (offset 1); Delete there deletes 2nd `*` -> `前 **xyz*| 后`!
+    let midState = state
+    handleInlineBoundaryArrowLeft(midState, (tr) => {
+      midState = midState.apply(tr)
+    })
+    expect(getEffectiveInlineBoundaryOffset(midState, getInlineBoundaryAtPos(midState.doc, 6))).toBe(1)
+    expect(
+      handleInlineDelimiterDeleteCommand(midState, (tr) => {
+        midState = midState.apply(tr)
+      })
+    ).toBe(true)
+    expect(midState.doc.firstChild?.textContent).toBe('前 **xyz* 后')
+
+    // Stepping ArrowLeft twice from `**xyz**|` -> `**xyz|**` (offset 0, inside bold!)
+    let insideRight = state
+    handleInlineBoundaryArrowLeft(insideRight, (tr) => {
+      insideRight = insideRight.apply(tr)
+    })
+    handleInlineBoundaryArrowLeft(insideRight, (tr) => {
+      insideRight = insideRight.apply(tr)
+    })
+    expect(getEffectiveInlineBoundaryOffset(insideRight, getInlineBoundaryAtPos(insideRight.doc, 6))).toBe(0)
+    expect(insideRight.storedMarks?.map((m) => m.type.name)).toEqual(['strong'])
+
+    // Delete at `**xyz|**` deletes 1st `*` of closing `**` -> `前 **xyz|* 后`!
+    expect(
+      handleInlineDelimiterDeleteCommand(insideRight, (tr) => {
+        insideRight = insideRight.apply(tr)
+      })
+    ).toBe(true)
+    expect(insideRight.doc.firstChild?.textContent).toBe('前 **xyz* 后')
+    expect(insideRight.selection.from).toBe(8) // right between `z` and `*`!
+
+    // Also verify inline code `` `abc` ``, highlight `==hi==`, and link `[Notelia](https://x.com)` unwrap on Backspace!
+    for (const [md, expectedAfterBs] of [
+      ['`abc`', '`abc'],
+      ['==hi==', '==hi='],
+      ['~~del~~', '~~del~'],
+      ['*ital*', '*ital'],
+      ['[Notelia](https://x.com)', '[Notelia](https://x.com']
+    ] as const) {
+      let s = EditorState.create({ doc: parseMarkdownToDoc(md), plugins: [plugin] })
+      const endPos = s.doc.firstChild!.content.size + 1
+      s = s.apply(s.tr.setSelection(TextSelection.create(s.doc, endPos)))
+      expect(
+        handleInlineDelimiterBackspaceCommand(s, (tr) => {
+          s = s.apply(tr)
+        })
+      ).toBe(true)
+      expect(s.doc.firstChild?.textContent).toBe(expectedAfterBs)
+    }
   })
 })

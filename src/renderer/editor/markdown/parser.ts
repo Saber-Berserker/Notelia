@@ -366,9 +366,16 @@ function detectGitHubAlert(blockquoteNode: MdastNode): { alertType: AlertKind; b
   return { alertType, bodyBlocks }
 }
 
-function convertBlockNodes(nodes: MdastNode[] | undefined, opts: MarkdownParseOptions, rawSource = ''): PMNode[] {
+function convertBlockNodes(
+  nodes: MdastNode[] | undefined,
+  opts: MarkdownParseOptions,
+  rawSource = '',
+  isTopLevel = false,
+  rawLines?: string[]
+): PMNode[] {
   if (!nodes || nodes.length === 0) return []
   const result: PMNode[] = []
+  const lines = isTopLevel && rawSource ? rawLines || rawSource.split('\n') : undefined
 
   for (const node of nodes) {
     switch (node.type) {
@@ -386,6 +393,22 @@ function convertBlockNodes(nodes: MdastNode[] | undefined, opts: MarkdownParseOp
           break
         }
         const inlines = convertInlineNodes(node.children, [], opts, rawSource)
+        // Preserve intentional leading spaces/tabs on top-level paragraphs (since codeIndented is disabled)
+        if (
+          isTopLevel &&
+          lines &&
+          node.position?.start?.line &&
+          !(inlines.length === 1 && inlines[0].type === markoraSchema.nodes.image)
+        ) {
+          const rawLine = lines[node.position.start.line - 1] || ''
+          const leadMatch = rawLine.match(/^([ \t]+)/)
+          if (leadMatch) {
+            const firstText = inlines[0]?.isText ? inlines[0].text || '' : ''
+            if (!firstText.startsWith(leadMatch[1])) {
+              inlines.unshift(markoraSchema.text(leadMatch[1]))
+            }
+          }
+        }
         result.push(makeParagraph(inlines))
         break
       }
@@ -543,10 +566,18 @@ export interface ParsedDocWithLineMap {
   spans: ParsedBlockLineSpan[]
 }
 
+function remarkDisableIndentedCode(this: { data: () => { micromarkExtensions?: unknown[] } }): void {
+  const data = this.data()
+  const list = data.micromarkExtensions || (data.micromarkExtensions = [])
+  list.push({ disable: { null: ['codeIndented'] } })
+}
+
 export function parseMarkdownToDocWithLineMap(markdown: string, opts: MarkdownParseOptions = {}): ParsedDocWithLineMap {
   const preprocessed = preprocessMarkdown(markdown || '', opts)
+  const rawLines = preprocessed.split('\n')
   const processor = unified()
     .use(remarkParse)
+    .use(remarkDisableIndentedCode)
     .use(remarkGfm)
     .use(remarkFrontmatter, ['yaml'])
     .use(remarkMath)
@@ -556,7 +587,7 @@ export function parseMarkdownToDocWithLineMap(markdown: string, opts: MarkdownPa
 
   const rawEntries: Array<{ node: PMNode; startLine: number; endLine: number }> = []
   for (const child of topChildren) {
-    const converted = convertBlockNodes([child], opts, preprocessed)
+    const converted = convertBlockNodes([child], opts, preprocessed, true, rawLines)
     const startLine = Math.max(1, child.position?.start?.line ?? 1)
     const endLine = Math.max(startLine, child.position?.end?.line ?? startLine)
     for (const pmNode of converted) {
