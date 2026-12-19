@@ -84,16 +84,39 @@ export function buildApplicationMenu(ctx: MenuBuildContext): Menu {
         { label: t(loc, 'edit.cut'), role: 'cut' },
         { label: t(loc, 'edit.copy'), role: 'copy' },
         { label: t(loc, 'edit.paste'), role: 'paste' },
-        { label: t(loc, 'edit.copyAsMarkdown'), accelerator: acc('Copy as Markdown'), click: send('edit:copy-markdown') },
-        { label: t(loc, 'edit.copyAsHtml'), click: send('edit:copy-html') },
-        { label: t(loc, 'edit.copyAsPlainText'), click: send('edit:copy-plain') },
-        { label: t(loc, 'edit.pasteAsPlain'), accelerator: acc('Paste as Plain Text'), click: send('edit:paste-plain') },
+        {
+          label: t(loc, 'edit.group.clipboard'),
+          submenu: [
+            { label: t(loc, 'edit.copyAsMarkdown'), accelerator: acc('Copy as Markdown'), click: send('edit:copy-markdown') },
+            { label: t(loc, 'edit.copyAsHtml'), click: send('edit:copy-html') },
+            { label: t(loc, 'edit.copyAsPlainText'), click: send('edit:copy-plain') },
+            { label: t(loc, 'edit.pasteAsPlain'), accelerator: acc('Paste as Plain Text'), click: send('edit:paste-plain') }
+          ]
+        },
         { type: 'separator' },
-        { label: t(loc, 'edit.selectAll'), accelerator: acc('Select All') || 'CmdOrCtrl+A', click: send('edit:select-all') },
-        { type: 'separator' },
-        { label: t(loc, 'edit.find'), accelerator: acc('Find'), click: send('edit:find') },
-        { label: t(loc, 'edit.findAndReplace'), accelerator: acc('Find and Replace'), click: send('edit:replace') },
-        { label: t(loc, 'edit.searchInFiles'), accelerator: acc('Search in Files'), click: send('sidebar:search') },
+        {
+          label: t(loc, 'edit.group.selection'),
+          submenu: [
+            { label: t(loc, 'edit.selectAll'), accelerator: acc('Select All') || 'CmdOrCtrl+A', click: send('edit:select-all') },
+            { label: t(loc, 'edit.selectLine'), accelerator: acc('Select Line'), click: send('edit:select-line') },
+            { label: t(loc, 'edit.selectWord'), accelerator: acc('Select Word'), click: send('edit:select-word') },
+            { type: 'separator' },
+            { label: t(loc, 'edit.moveUp'), accelerator: acc('Move Block Up'), click: send('edit:move-up') },
+            { label: t(loc, 'edit.moveDown'), accelerator: acc('Move Block Down'), click: send('edit:move-down') },
+            { type: 'separator' },
+            { label: t(loc, 'edit.indent'), accelerator: 'Tab', registerAccelerator: false, click: send('edit:indent') },
+            { label: t(loc, 'edit.outdent'), accelerator: 'Shift+Tab', registerAccelerator: false, click: send('edit:outdent') },
+            { label: t(loc, 'edit.deleteBlock'), accelerator: acc('Delete Block'), click: send('edit:delete-block') }
+          ]
+        },
+        {
+          label: t(loc, 'edit.group.search'),
+          submenu: [
+            { label: t(loc, 'edit.find'), accelerator: acc('Find'), click: send('edit:find') },
+            { label: t(loc, 'edit.findAndReplace'), accelerator: acc('Find and Replace'), click: send('edit:replace') },
+            { label: t(loc, 'edit.searchInFiles'), accelerator: acc('Search in Files'), click: send('sidebar:search') }
+          ]
+        },
         { type: 'separator' },
         {
           label: t(loc, 'edit.imageTools'),
@@ -125,21 +148,57 @@ export function buildApplicationMenu(ctx: MenuBuildContext): Menu {
     {
       label: t(loc, 'menu.paragraph'),
       submenu: [
-        { label: t(loc, 'para.h1'), accelerator: acc('Heading 1'), click: send('para:heading', 1) },
-        { label: t(loc, 'para.h2'), accelerator: acc('Heading 2'), click: send('para:heading', 2) },
-        { label: t(loc, 'para.h3'), accelerator: acc('Heading 3'), click: send('para:heading', 3) },
-        { label: t(loc, 'para.h4'), accelerator: acc('Heading 4'), click: send('para:heading', 4) },
-        { label: t(loc, 'para.h5'), accelerator: acc('Heading 5'), click: send('para:heading', 5) },
-        { label: t(loc, 'para.h6'), accelerator: acc('Heading 6'), click: send('para:heading', 6) },
-        { label: t(loc, 'para.paragraph'), accelerator: acc('Paragraph'), click: send('para:paragraph') },
-        { type: 'separator' },
-        { label: t(loc, 'para.table'), accelerator: acc('Table'), click: send('para:table') },
-        { label: t(loc, 'para.codeFences'), accelerator: acc('Code Fences'), click: send('para:code-block') },
-        { label: t(loc, 'para.mathBlock'), accelerator: acc('Math Block'), click: send('para:math-block') },
-        { label: t(loc, 'para.quote'), accelerator: acc('Quote'), click: send('para:blockquote') },
         {
-          label: 'GitHub Alerts',
+          label: t(loc, 'para.group.headings'),
           submenu: [
+            { label: t(loc, 'para.h1'), accelerator: acc('Heading 1'), click: send('para:heading', 1) },
+            { label: t(loc, 'para.h2'), accelerator: acc('Heading 2'), click: send('para:heading', 2) },
+            { label: t(loc, 'para.h3'), accelerator: acc('Heading 3'), click: send('para:heading', 3) },
+            { label: t(loc, 'para.h4'), accelerator: acc('Heading 4'), click: send('para:heading', 4) },
+            { label: t(loc, 'para.h5'), accelerator: acc('Heading 5'), click: send('para:heading', 5) },
+            { label: t(loc, 'para.h6'), accelerator: acc('Heading 6'), click: send('para:heading', 6) },
+            { type: 'separator' },
+            { label: t(loc, 'para.increaseHeading'), accelerator: acc('Increase Heading Level'), click: send('para:increase-heading') },
+            { label: t(loc, 'para.decreaseHeading'), accelerator: acc('Decrease Heading Level'), click: send('para:decrease-heading') },
+            { label: t(loc, 'para.paragraph'), accelerator: acc('Paragraph'), click: send('para:paragraph') }
+          ]
+        },
+        {
+          label: t(loc, 'para.group.lists'),
+          submenu: [
+            { label: t(loc, 'para.orderedList'), accelerator: acc('Ordered List'), click: send('para:ordered-list') },
+            { label: t(loc, 'para.unorderedList'), accelerator: acc('Unordered List'), click: send('para:bullet-list') },
+            { label: t(loc, 'para.taskList'), accelerator: acc('Task List'), click: send('para:task-list') },
+            { type: 'separator' },
+            { label: t(loc, 'edit.indent'), accelerator: 'Tab', registerAccelerator: false, click: send('edit:indent') },
+            { label: t(loc, 'edit.outdent'), accelerator: 'Shift+Tab', registerAccelerator: false, click: send('edit:outdent') }
+          ]
+        },
+        {
+          label: t(loc, 'para.group.table'),
+          submenu: [
+            { label: t(loc, 'para.table'), accelerator: acc('Table'), click: send('para:table') },
+            { type: 'separator' },
+            { label: t(loc, 'para.tableLineBreak'), accelerator: acc('Table Line Break'), registerAccelerator: false, click: send('table:line-break') },
+            { label: t(loc, 'para.tableAddRowBelow'), accelerator: acc('Table Add Row Below'), registerAccelerator: false, click: send('table:add-row-after') },
+            { label: t(loc, 'para.tableAddRowAbove'), click: send('table:add-row-before') },
+            { label: t(loc, 'para.tableAddColBefore'), click: send('table:add-col-before') },
+            { label: t(loc, 'para.tableAddColAfter'), click: send('table:add-col-after') },
+            { type: 'separator' },
+            { label: t(loc, 'para.tableAlignLeft'), click: send('table:align-left') },
+            { label: t(loc, 'para.tableAlignCenter'), click: send('table:align-center') },
+            { label: t(loc, 'para.tableAlignRight'), click: send('table:align-right') },
+            { type: 'separator' },
+            { label: t(loc, 'para.tableDeleteRow'), click: send('table:delete-row') },
+            { label: t(loc, 'para.tableDeleteCol'), click: send('table:delete-col') },
+            { label: t(loc, 'para.tableDelete'), click: send('table:delete') }
+          ]
+        },
+        {
+          label: t(loc, 'para.group.quoteAlert'),
+          submenu: [
+            { label: t(loc, 'para.quote'), accelerator: acc('Quote'), click: send('para:blockquote') },
+            { type: 'separator' },
             { label: t(loc, 'para.alertNote'), click: send('para:alert', 'note') },
             { label: t(loc, 'para.alertTip'), click: send('para:alert', 'tip') },
             { label: t(loc, 'para.alertImportant'), click: send('para:alert', 'important') },
@@ -147,30 +206,51 @@ export function buildApplicationMenu(ctx: MenuBuildContext): Menu {
             { label: t(loc, 'para.alertCaution'), click: send('para:alert', 'caution') }
           ]
         },
-        { type: 'separator' },
-        { label: t(loc, 'para.orderedList'), accelerator: acc('Ordered List'), click: send('para:ordered-list') },
-        { label: t(loc, 'para.unorderedList'), accelerator: acc('Unordered List'), click: send('para:bullet-list') },
-        { label: t(loc, 'para.taskList'), click: send('para:task-list') },
-        { type: 'separator' },
-        { label: t(loc, 'para.hr'), click: send('para:hr') },
-        { label: t(loc, 'para.toc'), click: send('para:toc') },
-        { label: t(loc, 'para.yaml'), click: send('para:yaml') },
-        { label: t(loc, 'para.footnote'), click: send('para:footnote') },
-        { label: t(loc, 'para.htmlBlock'), click: send('para:html-block') }
+        {
+          label: t(loc, 'para.group.codeDiagram'),
+          submenu: [
+            { label: t(loc, 'para.codeFences'), accelerator: acc('Code Fences'), click: send('para:code-block') },
+            { label: t(loc, 'para.mathBlock'), accelerator: acc('Math Block'), click: send('para:math-block') },
+            { type: 'separator' },
+            { label: 'Mermaid', click: send('para:diagram', 'mermaid') },
+            { label: 'Flowchart', click: send('para:diagram', 'flow') },
+            { label: 'Sequence', click: send('para:diagram', 'sequence') }
+          ]
+        },
+        {
+          label: t(loc, 'para.group.other'),
+          submenu: [
+            { label: t(loc, 'para.hr'), click: send('para:hr') },
+            { label: t(loc, 'para.toc'), click: send('para:toc') },
+            { label: t(loc, 'para.yaml'), click: send('para:yaml') },
+            { label: t(loc, 'para.footnote'), click: send('para:footnote') },
+            { label: t(loc, 'para.htmlBlock'), click: send('para:html-block') }
+          ]
+        }
       ]
     },
     {
       label: t(loc, 'menu.format'),
       submenu: [
-        { label: t(loc, 'fmt.strong'), accelerator: acc('Strong'), click: send('fmt:strong') },
-        { label: t(loc, 'fmt.emphasis'), accelerator: acc('Emphasis'), click: send('fmt:em') },
-        { label: t(loc, 'fmt.underline'), accelerator: acc('Underline'), click: send('fmt:underline') },
-        { label: t(loc, 'fmt.code'), accelerator: acc('Code'), click: send('fmt:code') },
-        { label: t(loc, 'fmt.inlineMath'), click: send('fmt:inline-math') },
-        { label: t(loc, 'fmt.strike'), accelerator: acc('Strike'), click: send('fmt:strike') },
-        { label: t(loc, 'fmt.highlight'), accelerator: acc('Highlight'), click: send('fmt:highlight') },
-        { label: t(loc, 'fmt.superscript'), click: send('fmt:sup') },
-        { label: t(loc, 'fmt.subscript'), click: send('fmt:sub') },
+        {
+          label: t(loc, 'fmt.group.styles'),
+          submenu: [
+            { label: t(loc, 'fmt.strong'), accelerator: acc('Strong'), click: send('fmt:strong') },
+            { label: t(loc, 'fmt.emphasis'), accelerator: acc('Emphasis'), click: send('fmt:em') },
+            { label: t(loc, 'fmt.underline'), accelerator: acc('Underline'), click: send('fmt:underline') },
+            { label: t(loc, 'fmt.code'), accelerator: acc('Code'), click: send('fmt:code') },
+            { label: t(loc, 'fmt.strike'), accelerator: acc('Strike'), click: send('fmt:strike') },
+            { label: t(loc, 'fmt.highlight'), accelerator: acc('Highlight'), click: send('fmt:highlight') }
+          ]
+        },
+        {
+          label: t(loc, 'fmt.group.mathScript'),
+          submenu: [
+            { label: t(loc, 'fmt.inlineMath'), accelerator: acc('Inline Math'), click: send('fmt:inline-math') },
+            { label: t(loc, 'fmt.superscript'), click: send('fmt:sup') },
+            { label: t(loc, 'fmt.subscript'), click: send('fmt:sub') }
+          ]
+        },
         { type: 'separator' },
         { label: t(loc, 'fmt.hyperlink'), accelerator: acc('Hyperlink'), click: send('fmt:link') },
         { label: t(loc, 'fmt.image'), accelerator: acc('Image'), click: send('fmt:image') },
@@ -260,6 +340,20 @@ export function buildApplicationMenu(ctx: MenuBuildContext): Menu {
       ]
     }
   ]
+
+  // Display all customized shortcut labels in the native menu while routing actual keystrokes
+  // through the renderer's context-aware & shortcut-recorder-aware dispatchers (never hijacking inputs/code/recorder).
+  const disableNativeHijack = (items: MenuItemConstructorOptions[]): void => {
+    for (const item of items) {
+      if (item.accelerator && !item.role) {
+        item.registerAccelerator = false
+      }
+      if (Array.isArray(item.submenu)) {
+        disableNativeHijack(item.submenu)
+      }
+    }
+  }
+  disableNativeHijack(template)
 
   return Menu.buildFromTemplate(template)
 }

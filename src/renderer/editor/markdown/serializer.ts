@@ -167,7 +167,7 @@ function serializeTable(tableNode: PMNode): string {
         aligns[colIdx] = (cell.attrs.align as 'left' | 'center' | 'right' | null) || null
       }
       const parts: string[] = []
-      cell.forEach((p) => parts.push(serializeInline(p).replace(/\|/g, '\\|').replace(/\n/g, '<br/>')))
+      cell.forEach((p) => parts.push(serializeInline(p).replace(/\|/g, '\\|').replace(/  \n|\n/g, '<br/>')))
       cells.push(parts.join('<br/>').trim())
     })
     rows.push(cells)

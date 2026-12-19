@@ -8,6 +8,7 @@ import { keymap } from 'prosemirror-keymap'
 import { dropCursor } from 'prosemirror-dropcursor'
 import { gapCursor } from 'prosemirror-gapcursor'
 import { columnResizing, goToNextCell, isInTable, tableEditing } from 'prosemirror-tables'
+import { matchesKeyboardEvent, mergeKeyBindings, SHORTCUT_CATALOG } from '@shared/shortcuts'
 import type { AppSettings, OutlineItem, WordCountStats } from '@shared/types'
 import { markoraSchema, type AlertKind, type DiagramKind } from './schema'
 import { extractYamlMetadata, parseMarkdownToDoc, parseMarkdownToDocWithLineMap } from './markdown/parser'
@@ -55,13 +56,16 @@ import {
 import {
   createAutoPairBackspaceCommand,
   createAutoPairPlugin,
+  createInlineAutoReparsePlugin,
   handleHeadingStartBackspaceCommand,
+  handleRawLinkCommitOnEnterCommand,
   pasteMarkdownPlainText
 } from './plugins/editorErgonomics'
 import {
   CodeBlockNodeView,
   getFocusedCodeBlockCursorViewportTop,
   getFocusedCodeBlockPmPos,
+  handleFocusedCodeBlockAction,
   handleFocusedCodeBlockSelectAll,
   prefetchCodeBlockRuntime,
   refreshAllCodeBlockThemes
@@ -81,8 +85,13 @@ import {
 import {
   changeHeadingLevel,
   clearAllInlineFormat,
+  deleteCurrentBlockCommand,
+  handleBlockquoteStartBackspaceCommand,
+  handleStandaloneParagraphOutdentCommand,
+  handleTableCellLineBreakCommand,
+  handleTableEnterMoveBelowCommand,
+  handleTableTabNextOrAddRowCommand,
   indentList,
-  inlineMarkCommands,
   insertAlertBlock,
   insertCodeBlock,
   insertDiagramBlock,
@@ -92,14 +101,19 @@ import {
   insertImageNode,
   insertInlineMath,
   insertMathBlock,
+  insertSmartLinkInline,
   insertTable,
   insertTaskList,
   insertTocBlock,
   insertYamlFrontMatter,
   jumpToDocPos,
+  moveCurrentBlockCommand,
   outdentList,
+  selectCurrentLineCommand,
+  selectCurrentWordCommand,
   setHeading,
   setParagraph,
+  smartToggleInlineMark,
   tableCommands,
   toggleBlockquote,
   toggleBulletList,
@@ -291,6 +305,7 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
         createAutoPairPlugin(() => settingsRef.current),
         buildMarkoraInputRules(() => settingsRef.current),
         createCursorRevealPlugin(() => ({ expandSimpleBlock: settingsRef.current.expandSimpleBlock })),
+        createInlineAutoReparsePlugin(() => settingsRef.current),
         createLineGapClickPlugin(),
         createCustomCaretPlugin(),
         createTrailingEmptyLinePlugin(),
@@ -327,38 +342,18 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
         dropCursor({ color: 'var(--primary-color)', width: 2 }),
         gapCursor(),
         keymap({
-          'Mod-a': selectAll,
-          'Mod-z': undo,
-          'Mod-y': redo,
           'Mod-Shift-z': redo,
-          'Mod-b': inlineMarkCommands.strong,
-          'Mod-i': inlineMarkCommands.em,
-          'Mod-u': inlineMarkCommands.underline,
-          'Mod-Shift-`': inlineMarkCommands.code,
-          'Alt-Shift-5': inlineMarkCommands.strike,
-          'Mod-Shift-h': inlineMarkCommands.highlight,
-          'Mod-\\': clearAllInlineFormat(),
-          'Mod-1': setHeading(1),
-          'Mod-2': setHeading(2),
-          'Mod-3': setHeading(3),
-          'Mod-4': setHeading(4),
-          'Mod-5': setHeading(5),
-          'Mod-6': setHeading(6),
-          'Mod-0': setParagraph(),
-          'Mod-=': changeHeadingLevel(1),
-          'Mod--': changeHeadingLevel(-1),
-          'Mod-Shift-q': toggleBlockquote(),
-          'Mod-Shift-[': toggleOrderedList(),
-          'Mod-Shift-]': toggleBulletList(),
-          'Mod-Shift-k': insertCodeBlock(settingsRef.current.defaultCodeLang),
-          'Mod-Shift-m': insertMathBlock(''),
           ArrowRight: handleInlineBoundaryArrowRight,
           ArrowLeft: handleInlineBoundaryArrowLeft,
           'Shift-Enter': chainCommands(exitCode, (st, disp) => {
+            // T7: In-cell table line break is Alt+Enter (Excel style); Shift+Enter inserts hard_break outside tables
+            if (isInTable(st)) return false
             if (disp) disp(st.tr.replaceSelectionWith(markoraSchema.nodes.hard_break.create()).scrollIntoView())
             return true
           }),
           Enter: chainCommands(
+            handleRawLinkCommitOnEnterCommand,
+            handleTableEnterMoveBelowCommand,
             createMarkdownBlockEnterCommand(() => settingsRef.current),
             handleListEnterCommand
           ),
@@ -366,12 +361,13 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
             handleInlineDelimiterBackspaceCommand,
             createAutoPairBackspaceCommand(() => settingsRef.current),
             createAlertBlockBackspaceCommand(),
+            handleBlockquoteStartBackspaceCommand,
             handleHeadingStartBackspaceCommand,
             handleListBackspaceCommand
           ),
           Delete: chainCommands(handleInlineDelimiterDeleteCommand, handleListDeleteCommand),
           Tab: chainCommands(
-            goToNextCell(1),
+            handleTableTabNextOrAddRowCommand,
             indentList(),
             handleParagraphIndentIntoListCommand,
             handleListFirstItemTabNoop,
@@ -380,13 +376,12 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
               return true
             }
           ),
-          'Shift-Tab': chainCommands(goToNextCell(-1), handleContinuationParagraphOutdentCommand, outdentList()),
-          'Mod-Enter': chainCommands(
-            (st, disp) => (isInTable(st) ? tableCommands.addRowAfter(st, disp) : false),
-            createAlertBlockExitAfterCommand()
+          'Shift-Tab': chainCommands(
+            goToNextCell(-1),
+            handleContinuationParagraphOutdentCommand,
+            outdentList(),
+            handleStandaloneParagraphOutdentCommand(() => settingsRef.current.indentSize)
           ),
-          'Alt-ArrowUp': (st, disp) => (isInTable(st) ? tableCommands.moveTableRow(-1)(st, disp) : false),
-          'Alt-ArrowDown': (st, disp) => (isInTable(st) ? tableCommands.moveTableRow(1)(st, disp) : false),
           'Alt-ArrowLeft': (st, disp) => (isInTable(st) ? tableCommands.moveTableCol(-1)(st, disp) : false),
           'Alt-ArrowRight': (st, disp) => (isInTable(st) ? tableCommands.moveTableCol(1)(st, disp) : false)
         }),
@@ -800,7 +795,327 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
   useEffect(() => {
     sourceHandleRef.current?.setDark(isDark)
     refreshAllCodeBlockThemes(isDark, settings)
-  }, [isDark, settings.showLineNumbersForFence, settings.noLineWrapping])
+  }, [
+    isDark,
+    settings.showLineNumbersForFence,
+    settings.noLineWrapping,
+    settings.autoPairBrackets,
+    settings.codeIndentSize,
+    settings.indentByTab
+  ])
+
+  const executeEditorCommand = (command: string, payload?: unknown): boolean => {
+    const view = pmViewRef.current
+    const src = sourceHandleRef.current
+    const getLocale = (): string => settingsRef.current.locale
+
+    if (command === 'edit:select-all') {
+      if (src) {
+        const cm = src.view
+        cm.dispatch({ selection: { anchor: 0, head: cm.state.doc.length } })
+        cm.focus()
+        return true
+      }
+      if (handleFocusedCodeBlockSelectAll()) return true
+      if (!view) return false
+      selectAll(view.state, view.dispatch)
+      view.focus()
+      return true
+    }
+
+    if (
+      command === 'edit:select-line' ||
+      command === 'edit:select-word' ||
+      command === 'edit:delete-block' ||
+      command === 'edit:move-up' ||
+      command === 'edit:move-down' ||
+      command === 'edit:indent' ||
+      command === 'edit:outdent'
+    ) {
+      const shortAction = command.slice(5) as
+        | 'select-line'
+        | 'select-word'
+        | 'delete-block'
+        | 'move-up'
+        | 'move-down'
+        | 'indent'
+        | 'outdent'
+      if (src) return src.execAction(shortAction)
+      if (handleFocusedCodeBlockAction(shortAction)) return true
+      if (!view) return false
+      if (command === 'edit:select-line') {
+        const ok = selectCurrentLineCommand(view.state, view.dispatch)
+        if (ok) view.focus()
+        return ok
+      }
+      if (command === 'edit:select-word') {
+        const ok = selectCurrentWordCommand(getLocale)(view.state, view.dispatch)
+        if (ok) view.focus()
+        return ok
+      }
+      if (command === 'edit:delete-block') {
+        const ok = deleteCurrentBlockCommand(view.state, view.dispatch)
+        if (ok) view.focus()
+        return ok
+      }
+      if (command === 'edit:move-up') {
+        const ok = moveCurrentBlockCommand(-1)(view.state, view.dispatch)
+        if (ok) view.focus()
+        return ok
+      }
+      if (command === 'edit:move-down') {
+        const ok = moveCurrentBlockCommand(1)(view.state, view.dispatch)
+        if (ok) view.focus()
+        return ok
+      }
+      if (command === 'edit:indent') {
+        const ok =
+          indentList()(view.state, view.dispatch) ||
+          handleParagraphIndentIntoListCommand(view.state, view.dispatch) ||
+          (() => {
+            view.dispatch(view.state.tr.insertText(' '.repeat(settingsRef.current.indentSize || 2)))
+            return true
+          })()
+        if (ok) view.focus()
+        return ok
+      }
+      if (command === 'edit:outdent') {
+        const ok =
+          handleContinuationParagraphOutdentCommand(view.state, view.dispatch) ||
+          outdentList()(view.state, view.dispatch) ||
+          handleStandaloneParagraphOutdentCommand(() => settingsRef.current.indentSize)(view.state, view.dispatch)
+        if (ok) view.focus()
+        return ok
+      }
+    }
+
+    // T4: Pure Typora inline link (`Ctrl+K` or Format -> Hyperlink)
+    if (command === 'fmt:link') {
+      if (src) {
+        void window.markoraApi.system.readClipboard().then((clip) => {
+          src.execAction('link', typeof payload === 'string' ? payload : clip.text || '')
+        })
+        return true
+      }
+      if (!view) return false
+      if (typeof payload === 'string') {
+        const ok = toggleLink(payload)(view.state, view.dispatch, view)
+        view.focus()
+        return ok
+      }
+      void window.markoraApi.system.readClipboard().then((clip) => {
+        const activeView = pmViewRef.current
+        if (!activeView || readonlyRef.current) return
+        insertSmartLinkInline(clip.text || '')(activeView.state, activeView.dispatch, activeView)
+        activeView.focus()
+      })
+      return true
+    }
+
+    if (!view) return false
+    const run = (fn: (s: EditorState, d?: EditorView['dispatch'], v?: EditorView) => boolean): boolean => {
+      const ok = fn(view.state, view.dispatch, view)
+      if (ok) view.focus()
+      return ok
+    }
+
+    switch (command) {
+      case 'edit:undo':
+        return run(undo)
+      case 'edit:redo':
+        return run(redo)
+      case 'edit:copy-markdown': {
+        const ephemeral = Boolean(trailingEmptyLinePluginKey.getState(view.state)?.active)
+        const text = serializeSelectionToMarkdown(view.state, getSerializeOptions(), ephemeral)
+        void window.markoraApi.system.copyToClipboard({ text })
+        onToast(settingsRef.current.locale === 'zh-CN' ? '已复制为 Markdown' : 'Copied as Markdown')
+        return true
+      }
+      case 'edit:copy-html': {
+        const html = pmMountRef.current?.querySelector('.ProseMirror')?.innerHTML || ''
+        void window.markoraApi.system.copyToClipboard({ text: html, html })
+        onToast(settingsRef.current.locale === 'zh-CN' ? '已复制为 HTML' : 'Copied as HTML')
+        return true
+      }
+      case 'edit:copy-plain': {
+        const ephemeral = Boolean(trailingEmptyLinePluginKey.getState(view.state)?.active)
+        const payloadObj = buildClipboardPayload(
+          view.state,
+          { copyMarkdownByDefault: false },
+          getSerializeOptions(),
+          ephemeral
+        )
+        const text = view.state.selection.empty
+          ? sliceToPlainText(view.state.doc.slice(0, view.state.doc.content.size))
+          : payloadObj.plainText
+        void window.markoraApi.system.copyToClipboard({ text })
+        onToast(settingsRef.current.locale === 'zh-CN' ? '已复制为纯文本' : 'Copied as Plain Text')
+        return true
+      }
+      case 'edit:paste-plain':
+        void window.markoraApi.system.readClipboard().then((clip) => {
+          if (clip.text && !readonlyRef.current) {
+            const normalized = clip.text.replace(/\r\n/g, '\n')
+            const lines = normalized.split('\n')
+            if (lines.length === 1 || view.state.selection.$from.parent.type.spec.code) {
+              view.dispatch(view.state.tr.insertText(normalized).scrollIntoView())
+            } else {
+              const paras = lines.map((line) =>
+                markoraSchema.nodes.paragraph.create(null, line ? [markoraSchema.text(line)] : [])
+              )
+              view.dispatch(view.state.tr.replaceSelection(new Slice(Fragment.from(paras), 1, 1)).scrollIntoView())
+            }
+            view.focus()
+          }
+        })
+        return true
+      case 'para:heading':
+        return run(setHeading(Number(payload) || 1))
+      case 'para:paragraph':
+        return run(setParagraph())
+      case 'para:increase-heading':
+        return run(changeHeadingLevel(1))
+      case 'para:decrease-heading':
+        return run(changeHeadingLevel(-1))
+      case 'para:table':
+        if (payload && typeof payload === 'object') {
+          const p = payload as { rows: number; cols: number }
+          return run(insertTable(p.rows, p.cols))
+        }
+        onRequestInsertTable()
+        return true
+      case 'para:code-block':
+        return run(insertCodeBlock(typeof payload === 'string' ? payload : settingsRef.current.defaultCodeLang))
+      case 'para:math-block':
+        return run(insertMathBlock(''))
+      case 'para:diagram':
+        return run(insertDiagramBlock((payload as DiagramKind) || 'mermaid'))
+      case 'para:blockquote':
+        return run(toggleBlockquote())
+      case 'para:alert':
+        return run(insertAlertBlock((payload as AlertKind) || 'note'))
+      case 'para:ordered-list':
+        return run(toggleOrderedList())
+      case 'para:bullet-list':
+        return run(toggleBulletList())
+      case 'para:task-list':
+        return run(insertTaskList())
+      case 'para:hr':
+        return run(insertHorizontalRule())
+      case 'para:toc':
+        return run(insertTocBlock())
+      case 'para:yaml':
+        return run(insertYamlFrontMatter())
+      case 'para:footnote':
+        return run(insertFootnote())
+      case 'para:html-block':
+        return run(insertHtmlBlock())
+      case 'fmt:strong':
+        return run(smartToggleInlineMark(markoraSchema.marks.strong, getLocale))
+      case 'fmt:em':
+        return run(smartToggleInlineMark(markoraSchema.marks.em, getLocale))
+      case 'fmt:underline':
+        return run(smartToggleInlineMark(markoraSchema.marks.underline, getLocale))
+      case 'fmt:code':
+        return run(smartToggleInlineMark(markoraSchema.marks.code, getLocale))
+      case 'fmt:inline-math':
+        return run(insertInlineMath())
+      case 'fmt:strike':
+        return run(smartToggleInlineMark(markoraSchema.marks.strike, getLocale))
+      case 'fmt:highlight':
+        return run(smartToggleInlineMark(markoraSchema.marks.highlight, getLocale))
+      case 'fmt:sup':
+        return run(smartToggleInlineMark(markoraSchema.marks.superscript, getLocale))
+      case 'fmt:sub':
+        return run(smartToggleInlineMark(markoraSchema.marks.subscript, getLocale))
+      case 'fmt:image':
+      case 'image:insert-local':
+        void window.markoraApi.images.selectImageDialog().then((imgPath) => {
+          if (imgPath) void handleImageBlobOrFile({ sourcePath: imgPath })
+        })
+        return true
+      case 'fmt:clear':
+        return run(clearAllInlineFormat())
+      case 'table:line-break':
+        return run(handleTableCellLineBreakCommand)
+      case 'table:add-row-before':
+        return run(tableCommands.addRowBefore)
+      case 'table:add-row-after':
+        if (isInTable(view.state)) return run(tableCommands.addRowAfter)
+        return run(createAlertBlockExitAfterCommand())
+      case 'table:add-col-before':
+        return run(tableCommands.addColumnBefore)
+      case 'table:add-col-after':
+        return run(tableCommands.addColumnAfter)
+      case 'table:delete-row':
+        return run(tableCommands.deleteRow)
+      case 'table:delete-col':
+        return run(tableCommands.deleteColumn)
+      case 'table:move-row-up':
+        return run(tableCommands.moveTableRow(-1))
+      case 'table:move-row-down':
+        return run(tableCommands.moveTableRow(1))
+      case 'table:move-col-left':
+        return run(tableCommands.moveTableCol(-1))
+      case 'table:move-col-right':
+        return run(tableCommands.moveTableCol(1))
+      case 'table:align-left':
+        return run(tableCommands.setTableColumnAlign('left'))
+      case 'table:align-center':
+        return run(tableCommands.setTableColumnAlign('center'))
+      case 'table:align-right':
+        return run(tableCommands.setTableColumnAlign('right'))
+      case 'table:delete':
+        return run(tableCommands.deleteTable)
+      default:
+        return false
+    }
+  }
+
+  const executeEditorCommandRef = useRef<(command: string, payload?: unknown) => boolean>(() => false)
+  executeEditorCommandRef.current = executeEditorCommand
+
+  // Dynamic live editor shortcut dispatcher (honors user customizations from Preferences immediately!)
+  useEffect(() => {
+    const containerEl = contentScrollRef.current
+    if (!containerEl) return
+    const editorEntries = SHORTCUT_CATALOG.filter((entry) => entry.scope === 'editor')
+    const codeSafeCommands = new Set([
+      'edit:select-all',
+      'edit:select-line',
+      'edit:select-word',
+      'edit:delete-block',
+      'edit:move-up',
+      'edit:move-down'
+    ])
+    const alwaysConsumeInPm = new Set(['edit:undo', 'edit:redo', 'edit:move-up', 'edit:move-down'])
+
+    const onEditorKeyDown = (e: KeyboardEvent): void => {
+      if (readonlyRef.current) return
+      const target = e.target as HTMLElement | null
+      if (target?.closest('input, textarea, select, [data-shortcut-recorder="true"]')) return
+
+      const inCodeMirror = Boolean(target?.closest('.cm-editor'))
+      const bindings = mergeKeyBindings(settingsRef.current.keyBinding)
+
+      for (const entry of editorEntries) {
+        const combo = bindings[entry.id]
+        if (!combo || !matchesKeyboardEvent(e, combo)) continue
+        if (inCodeMirror && !codeSafeCommands.has(entry.command)) {
+          return
+        }
+        const handled = executeEditorCommandRef.current(entry.command, entry.payload)
+        if (handled || (!inCodeMirror && alwaysConsumeInPm.has(entry.command))) {
+          e.preventDefault()
+          e.stopPropagation()
+        }
+        return
+      }
+    }
+
+    containerEl.addEventListener('keydown', onEditorKeyDown, true)
+    return () => containerEl.removeEventListener('keydown', onEditorKeyDown, true)
+  }, [])
 
   useImperativeHandle(ref, () => ({
     loadMarkdown(markdown: string) {
@@ -861,223 +1176,7 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
       view.focus()
     },
     execCommand(command: string, payload?: unknown) {
-      const view = pmViewRef.current
-      if (!view) return
-      const run = (fn: (s: EditorState, d?: EditorView['dispatch'], v?: EditorView) => boolean): void => {
-        fn(view.state, view.dispatch, view)
-        view.focus()
-      }
-      switch (command) {
-        case 'edit:undo':
-          run(undo)
-          break
-        case 'edit:redo':
-          run(redo)
-          break
-        case 'edit:select-all': {
-          if (sourceHandleRef.current) {
-            const cm = sourceHandleRef.current.view
-            cm.dispatch({ selection: { anchor: 0, head: cm.state.doc.length } })
-            cm.focus()
-            break
-          }
-          if (handleFocusedCodeBlockSelectAll()) {
-            break
-          }
-          selectAll(view.state, view.dispatch)
-          view.focus()
-          break
-        }
-        case 'edit:copy-markdown': {
-          const ephemeral = Boolean(trailingEmptyLinePluginKey.getState(view.state)?.active)
-          const text = serializeSelectionToMarkdown(view.state, getSerializeOptions(), ephemeral)
-          void window.markoraApi.system.copyToClipboard({ text })
-          onToast(settingsRef.current.locale === 'zh-CN' ? '已复制为 Markdown' : 'Copied as Markdown')
-          break
-        }
-        case 'edit:copy-html': {
-          const html = pmMountRef.current?.querySelector('.ProseMirror')?.innerHTML || ''
-          void window.markoraApi.system.copyToClipboard({ text: html, html })
-          onToast(settingsRef.current.locale === 'zh-CN' ? '已复制为 HTML' : 'Copied as HTML')
-          break
-        }
-        case 'edit:copy-plain': {
-          const ephemeral = Boolean(trailingEmptyLinePluginKey.getState(view.state)?.active)
-          const payload = buildClipboardPayload(
-            view.state,
-            { copyMarkdownByDefault: false },
-            getSerializeOptions(),
-            ephemeral
-          )
-          const text = view.state.selection.empty
-            ? sliceToPlainText(view.state.doc.slice(0, view.state.doc.content.size))
-            : payload.plainText
-          void window.markoraApi.system.copyToClipboard({ text })
-          onToast(settingsRef.current.locale === 'zh-CN' ? '已复制为纯文本' : 'Copied as Plain Text')
-          break
-        }
-        case 'edit:paste-plain':
-          void window.markoraApi.system.readClipboard().then((clip) => {
-            if (clip.text && !readonlyRef.current) {
-              const normalized = clip.text.replace(/\r\n/g, '\n')
-              const lines = normalized.split('\n')
-              if (lines.length === 1 || view.state.selection.$from.parent.type.spec.code) {
-                view.dispatch(view.state.tr.insertText(normalized).scrollIntoView())
-              } else {
-                const paras = lines.map((line) =>
-                  markoraSchema.nodes.paragraph.create(null, line ? [markoraSchema.text(line)] : [])
-                )
-                view.dispatch(view.state.tr.replaceSelection(new Slice(Fragment.from(paras), 1, 1)).scrollIntoView())
-              }
-              view.focus()
-            }
-          })
-          break
-        case 'para:heading':
-          run(setHeading(Number(payload) || 1))
-          break
-        case 'para:paragraph':
-          run(setParagraph())
-          break
-        case 'para:increase-heading':
-          run(changeHeadingLevel(1))
-          break
-        case 'para:decrease-heading':
-          run(changeHeadingLevel(-1))
-          break
-        case 'para:table':
-          if (payload && typeof payload === 'object') {
-            const p = payload as { rows: number; cols: number }
-            run(insertTable(p.rows, p.cols))
-          } else {
-            onRequestInsertTable()
-          }
-          break
-        case 'para:code-block':
-          run(insertCodeBlock(typeof payload === 'string' ? payload : settingsRef.current.defaultCodeLang))
-          break
-        case 'para:math-block':
-          run(insertMathBlock(''))
-          break
-        case 'para:diagram':
-          run(insertDiagramBlock((payload as DiagramKind) || 'mermaid'))
-          break
-        case 'para:blockquote':
-          run(toggleBlockquote())
-          break
-        case 'para:alert':
-          run(insertAlertBlock((payload as AlertKind) || 'note'))
-          break
-        case 'para:ordered-list':
-          run(toggleOrderedList())
-          break
-        case 'para:bullet-list':
-          run(toggleBulletList())
-          break
-        case 'para:task-list':
-          run(insertTaskList())
-          break
-        case 'para:hr':
-          run(insertHorizontalRule())
-          break
-        case 'para:toc':
-          run(insertTocBlock())
-          break
-        case 'para:yaml':
-          run(insertYamlFrontMatter())
-          break
-        case 'para:footnote':
-          run(insertFootnote())
-          break
-        case 'para:html-block':
-          run(insertHtmlBlock())
-          break
-        case 'fmt:strong':
-          run(inlineMarkCommands.strong)
-          break
-        case 'fmt:em':
-          run(inlineMarkCommands.em)
-          break
-        case 'fmt:underline':
-          run(inlineMarkCommands.underline)
-          break
-        case 'fmt:code':
-          run(inlineMarkCommands.code)
-          break
-        case 'fmt:inline-math':
-          run(insertInlineMath())
-          break
-        case 'fmt:strike':
-          run(inlineMarkCommands.strike)
-          break
-        case 'fmt:highlight':
-          run(inlineMarkCommands.highlight)
-          break
-        case 'fmt:sup':
-          run(inlineMarkCommands.sup)
-          break
-        case 'fmt:sub':
-          run(inlineMarkCommands.sub)
-          break
-        case 'fmt:link':
-          if (typeof payload === 'string') {
-            run(toggleLink(payload))
-          } else {
-            onRequestInsertLink()
-          }
-          break
-        case 'fmt:image':
-        case 'image:insert-local':
-          void window.markoraApi.images.selectImageDialog().then((imgPath) => {
-            if (imgPath) void handleImageBlobOrFile({ sourcePath: imgPath })
-          })
-          break
-        case 'fmt:clear':
-          run(clearAllInlineFormat())
-          break
-        case 'table:add-row-before':
-          run(tableCommands.addRowBefore)
-          break
-        case 'table:add-row-after':
-          run(tableCommands.addRowAfter)
-          break
-        case 'table:add-col-before':
-          run(tableCommands.addColumnBefore)
-          break
-        case 'table:add-col-after':
-          run(tableCommands.addColumnAfter)
-          break
-        case 'table:delete-row':
-          run(tableCommands.deleteRow)
-          break
-        case 'table:delete-col':
-          run(tableCommands.deleteColumn)
-          break
-        case 'table:move-row-up':
-          run(tableCommands.moveTableRow(-1))
-          break
-        case 'table:move-row-down':
-          run(tableCommands.moveTableRow(1))
-          break
-        case 'table:move-col-left':
-          run(tableCommands.moveTableCol(-1))
-          break
-        case 'table:move-col-right':
-          run(tableCommands.moveTableCol(1))
-          break
-        case 'table:align-left':
-          run(tableCommands.setTableColumnAlign('left'))
-          break
-        case 'table:align-center':
-          run(tableCommands.setTableColumnAlign('center'))
-          break
-        case 'table:align-right':
-          run(tableCommands.setTableColumnAlign('right'))
-          break
-        case 'table:delete':
-          run(tableCommands.deleteTable)
-          break
-      }
+      executeEditorCommand(command, payload)
     },
     jumpToPos(pos: number) {
       if (pmViewRef.current) jumpToDocPos(pmViewRef.current, pos)
@@ -1157,6 +1256,7 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
   // Suppress unused warnings on kept props/imports
   void toggleMark
   void onDropExternalFile
+  void onRequestInsertLink
 
   /**
    * Typora-faithful .unholdable bottom empty line:

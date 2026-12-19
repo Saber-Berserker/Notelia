@@ -367,6 +367,21 @@ export interface WindowBootstrap {
   advancedConfigPath: string
 }
 
+export interface ContextMenuItem {
+  id: string
+  label?: string
+  type?: 'separator' | 'checkbox' | 'normal' | 'submenu'
+  checked?: boolean
+  enabled?: boolean
+  accelerator?: string
+  submenu?: ContextMenuItem[]
+}
+
+export interface ContextMenuAnchor {
+  x: number
+  y: number
+}
+
 export interface MarkoraApi {
   window: {
     getSyncBootstrap?(): WindowBootstrap | null
@@ -504,6 +519,6 @@ export interface MarkoraApi {
     readClipboard(): Promise<{ text: string; html: string; hasImage: boolean; imageDataUrl?: string }>
     registerExplorerNewMarkdown(enable: boolean): Promise<{ ok: boolean; message: string }>
     updateMenuState(state: Record<string, boolean | string>): Promise<void>
-    showContextMenu(items: Array<{ id: string; label?: string; type?: 'separator' | 'checkbox' | 'normal'; checked?: boolean; enabled?: boolean; accelerator?: string }>): Promise<string | null>
+    showContextMenu(items: ContextMenuItem[], anchor?: ContextMenuAnchor): Promise<string | null>
   }
 }

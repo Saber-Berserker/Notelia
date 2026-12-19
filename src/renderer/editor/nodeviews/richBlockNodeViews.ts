@@ -157,8 +157,14 @@ export class MathBlockNodeView implements NodeView {
   }
 }
 
+let pendingInlineMathEntryEdge: 'start' | 'end' | 'select' = 'select'
+
+export function setPendingInlineMathEntryEdge(edge: 'start' | 'end' | 'select'): void {
+  pendingInlineMathEntryEdge = edge
+}
+
 /**
- * Inline Math NodeView ($...$) — click to edit inline with live MathJax preview popover.
+ * Inline Math NodeView ($...$) — click OR ArrowLeft/ArrowRight to edit inline with live MathJax preview popover.
  */
 export class InlineMathNodeView implements NodeView {
   dom: HTMLElement
@@ -166,6 +172,7 @@ export class InlineMathNodeView implements NodeView {
   private readonly view: PMView
   private readonly getPos: () => number | undefined
   private editing = false
+  private exiting = false
   private readonly renderSpan: HTMLElement
   private readonly editBox: HTMLElement
   private readonly input: HTMLInputElement
@@ -184,6 +191,7 @@ export class InlineMathNodeView implements NodeView {
     this.renderSpan.addEventListener('click', (e) => {
       e.preventDefault()
       e.stopPropagation()
+      setPendingInlineMathEntryEdge('select')
       this.setEditing(true)
     })
 
@@ -205,12 +213,37 @@ export class InlineMathNodeView implements NodeView {
     this.input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' || e.key === 'Escape') {
         e.preventDefault()
-        this.setEditing(false)
-        this.view.focus()
+        e.stopPropagation()
+        this.exitToDoc('after')
+        return
+      }
+      if (e.key === 'ArrowLeft' && !e.shiftKey && this.input.selectionStart === 0 && this.input.selectionEnd === 0) {
+        e.preventDefault()
+        e.stopPropagation()
+        this.exitToDoc('before')
+        return
+      }
+      if (
+        e.key === 'ArrowRight' &&
+        !e.shiftKey &&
+        this.input.selectionStart === this.input.value.length &&
+        this.input.selectionEnd === this.input.value.length
+      ) {
+        e.preventDefault()
+        e.stopPropagation()
+        this.exitToDoc('after')
+        return
+      }
+      if (e.key === 'Backspace' && this.input.value.length === 0) {
+        e.preventDefault()
+        e.stopPropagation()
+        this.deleteEmptyNode()
       }
     })
     this.input.addEventListener('blur', () => {
-      this.setEditing(false)
+      if (!this.exiting) {
+        this.setEditing(false)
+      }
     })
 
     const close$ = document.createElement('span')
@@ -231,16 +264,55 @@ export class InlineMathNodeView implements NodeView {
     void this.renderInline(String(node.attrs.content || ''))
   }
 
+  private exitToDoc(side: 'before' | 'after'): void {
+    this.exiting = true
+    this.setEditing(false)
+    const pos = this.getPos()
+    if (pos !== undefined) {
+      const targetPos = side === 'before' ? pos : pos + this.node.nodeSize
+      const clamped = Math.max(0, Math.min(targetPos, this.view.state.doc.content.size))
+      this.view.dispatch(this.view.state.tr.setSelection(TextSelection.create(this.view.state.doc, clamped)))
+    }
+    this.view.focus()
+    setTimeout(() => {
+      this.exiting = false
+    }, 0)
+  }
+
+  private deleteEmptyNode(): void {
+    this.exiting = true
+    this.setEditing(false)
+    const pos = this.getPos()
+    if (pos !== undefined) {
+      const tr = this.view.state.tr.delete(pos, pos + this.node.nodeSize)
+      tr.setSelection(TextSelection.create(tr.doc, Math.min(pos, tr.doc.content.size)))
+      this.view.dispatch(tr)
+    }
+    this.view.focus()
+    setTimeout(() => {
+      this.exiting = false
+    }, 0)
+  }
+
   private setEditing(flag: boolean): void {
     this.editing = flag
     this.renderSpan.style.display = flag ? 'none' : 'inline'
     this.editBox.style.display = flag ? 'inline-flex' : 'none'
     if (flag) {
+      const edge = pendingInlineMathEntryEdge
+      pendingInlineMathEntryEdge = 'select'
       this.input.value = String(this.node.attrs.content || '')
       void this.refreshPopover(this.input.value)
       setTimeout(() => {
         this.input.focus()
-        this.input.select()
+        const len = this.input.value.length
+        if (edge === 'start') {
+          this.input.setSelectionRange(0, 0)
+        } else if (edge === 'end') {
+          this.input.setSelectionRange(len, len)
+        } else {
+          this.input.select()
+        }
       }, 0)
     } else {
       void this.renderInline(String(this.node.attrs.content || ''))
@@ -250,6 +322,7 @@ export class InlineMathNodeView implements NodeView {
   private commit(content: string): void {
     const pos = this.getPos()
     if (pos === undefined) return
+    if (String(this.node.attrs.content || '') === content) return
     this.view.dispatch(this.view.state.tr.setNodeMarkup(pos, undefined, { content }))
   }
 
@@ -279,11 +352,14 @@ export class InlineMathNodeView implements NodeView {
   }
 
   deselectNode(): void {
-    this.setEditing(false)
+    if (!this.exiting) {
+      this.setEditing(false)
+    }
   }
 
   stopEvent(event: Event): boolean {
-    return (event.target as HTMLElement | null) === this.input
+    const target = event.target as HTMLElement | null
+    return target === this.input || (this.editing && Boolean(target?.closest('.md-inline-math-edit-box')))
   }
 
   ignoreMutation(): boolean {

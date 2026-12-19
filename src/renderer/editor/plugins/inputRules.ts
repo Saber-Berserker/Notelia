@@ -290,6 +290,53 @@ export function buildMarkoraInputRules(getSettings: () => AppSettings): Plugin {
     }))
   )
 
+  // T6: Unicode punctuation remapping while typing (when `remapUnicodePunctuation` is enabled)
+  // Full-width `＃ ` .. `＃＃＃＃＃＃ ` -> Heading 1..6
+  rules.push(
+    new InputRule(/^(＃{1,6})\s$/, (state, match, start, end) => {
+      if (!getSettings().remapUnicodePunctuation) return null
+      const $start = state.doc.resolve(start)
+      if ($start.parent.type !== markoraSchema.nodes.paragraph || start !== $start.start()) return null
+      const tr = state.tr.delete(start, end)
+      tr.setBlockType(tr.mapping.map(start), tr.mapping.map(start), markoraSchema.nodes.heading, {
+        level: match[1].length
+      })
+      return tr
+    })
+  )
+
+  // Full-width `》 ` -> Blockquote
+  rules.push(
+    new InputRule(/^\s*》\s$/, (state, _match, start, end) => {
+      if (!getSettings().remapUnicodePunctuation) return null
+      const $start = state.doc.resolve(start)
+      if ($start.parent.type !== markoraSchema.nodes.paragraph || start !== $start.start()) return null
+      const bq = markoraSchema.nodes.blockquote.create(null, [markoraSchema.nodes.paragraph.create()])
+      const tr = replaceWholeParagraphWith(state, start, end, bq)
+      if (!tr) return null
+      const paraFrom = $start.before()
+      tr.setSelection(TextSelection.create(tr.doc, paraFrom + 2))
+      return tr
+    })
+  )
+
+  // Full-width `· ` / `• ` / `、 ` -> Bullet list
+  rules.push(
+    new InputRule(/^\s*[·•、]\s$/, (state, _match, start, end) => {
+      if (!getSettings().remapUnicodePunctuation) return null
+      const $start = state.doc.resolve(start)
+      if ($start.parent.type !== markoraSchema.nodes.paragraph || start !== $start.start()) return null
+      const list = markoraSchema.nodes.bullet_list.create(null, [
+        markoraSchema.nodes.list_item.create(null, [markoraSchema.nodes.paragraph.create()])
+      ])
+      const tr = replaceWholeParagraphWith(state, start, end, list)
+      if (!tr) return null
+      const paraFrom = $start.before()
+      tr.setSelection(TextSelection.create(tr.doc, paraFrom + 3))
+      return tr
+    })
+  )
+
   // Blockquote: > + space
   rules.push(wrappingInputRule(/^\s*>\s$/, markoraSchema.nodes.blockquote))
 
@@ -405,6 +452,33 @@ export function buildMarkoraInputRules(getSettings: () => AppSettings): Plugin {
       const outerMarks = state.doc.resolve(start).marks()
       const linkMark = markoraSchema.marks.link.create({ href: match[2] })
       const tr = state.tr.replaceWith(start, end, markoraSchema.text(match[1], linkMark.addToSet(outerMarks)))
+      tr.setStoredMarks(outerMarks)
+      tr.setMeta(INLINE_MARK_EXIT_META, true)
+      return tr
+    })
+  )
+
+  // T6: Live Autolink (`https://...` / `http://...` / `www....` + Space -> clickable link + trailing space)
+  rules.push(
+    new InputRule(/(?:^|\s)((?:https?:\/\/|www\.)[^\s<>()]+)\s$/, (state, match, start, end) => {
+      if (!getSettings().enableAutoLink) return null
+      const $start = state.doc.resolve(start)
+      if ($start.parent.type.spec.code) return null
+      const rawUrl = match[1]
+      const trimmedUrl = rawUrl.replace(/[.,;:!?。，；：！？]+$/, '')
+      if (!trimmedUrl) return null
+      const trailingPunct = rawUrl.slice(trimmedUrl.length)
+      const urlStart = start + (match[0].length - rawUrl.length - 1)
+      const outerMarks = state.doc.resolve(urlStart).marks()
+      if (outerMarks.some((m) => m.type === markoraSchema.marks.link || m.type === markoraSchema.marks.code)) {
+        return null
+      }
+      const href = trimmedUrl.startsWith('www.') ? `https://${trimmedUrl}` : trimmedUrl
+      const linkMark = markoraSchema.marks.link.create({ href })
+      const tr = state.tr.replaceWith(urlStart, end, [
+        markoraSchema.text(trimmedUrl, linkMark.addToSet(outerMarks)),
+        markoraSchema.text(`${trailingPunct} `, outerMarks)
+      ])
       tr.setStoredMarks(outerMarks)
       tr.setMeta(INLINE_MARK_EXIT_META, true)
       return tr

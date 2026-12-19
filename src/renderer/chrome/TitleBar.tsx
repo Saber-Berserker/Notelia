@@ -1,7 +1,7 @@
 import React from 'react'
 import { Menu, Minus, Square, Copy, X, Pin, PinOff, Search } from 'lucide-react'
 import { t } from '@shared/i18n'
-import type { LocaleCode } from '@shared/types'
+import type { ContextMenuAnchor, LocaleCode } from '@shared/types'
 
 interface TitleBarProps {
   locale: LocaleCode
@@ -11,7 +11,7 @@ interface TitleBarProps {
   alwaysOnTop: boolean
   megaMenuOpen: boolean
   onToggleMegaMenu: () => void
-  onQuickMenuClick: (menu: 'edit' | 'paragraph' | 'format' | 'view' | 'themes') => void
+  onQuickMenuClick: (menu: 'edit' | 'paragraph' | 'format' | 'view' | 'themes', anchor?: ContextMenuAnchor) => void
   onOpenGlobalSearch: () => void
   onToggleAlwaysOnTop: () => void
   onMinimize: () => void
@@ -56,19 +56,59 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           >
             {t(locale, 'menu.file')}
           </button>
-          <button type="button" className="titlebar-menu-item" onClick={() => onQuickMenuClick('edit')}>
+          <button
+            type="button"
+            className="titlebar-menu-item"
+            data-testid="titlebar-edit-btn"
+            onClick={(e) => {
+              const r = e.currentTarget.getBoundingClientRect()
+              onQuickMenuClick('edit', { x: r.left, y: r.bottom })
+            }}
+          >
             {t(locale, 'menu.edit')}
           </button>
-          <button type="button" className="titlebar-menu-item" onClick={() => onQuickMenuClick('paragraph')}>
+          <button
+            type="button"
+            className="titlebar-menu-item"
+            data-testid="titlebar-paragraph-btn"
+            onClick={(e) => {
+              const r = e.currentTarget.getBoundingClientRect()
+              onQuickMenuClick('paragraph', { x: r.left, y: r.bottom })
+            }}
+          >
             {t(locale, 'menu.paragraph')}
           </button>
-          <button type="button" className="titlebar-menu-item" onClick={() => onQuickMenuClick('format')}>
+          <button
+            type="button"
+            className="titlebar-menu-item"
+            data-testid="titlebar-format-btn"
+            onClick={(e) => {
+              const r = e.currentTarget.getBoundingClientRect()
+              onQuickMenuClick('format', { x: r.left, y: r.bottom })
+            }}
+          >
             {t(locale, 'menu.format')}
           </button>
-          <button type="button" className="titlebar-menu-item" onClick={() => onQuickMenuClick('view')}>
+          <button
+            type="button"
+            className="titlebar-menu-item"
+            data-testid="titlebar-view-btn"
+            onClick={(e) => {
+              const r = e.currentTarget.getBoundingClientRect()
+              onQuickMenuClick('view', { x: r.left, y: r.bottom })
+            }}
+          >
             {t(locale, 'menu.view')}
           </button>
-          <button type="button" className="titlebar-menu-item" onClick={() => onQuickMenuClick('themes')}>
+          <button
+            type="button"
+            className="titlebar-menu-item"
+            data-testid="titlebar-themes-btn"
+            onClick={(e) => {
+              const r = e.currentTarget.getBoundingClientRect()
+              onQuickMenuClick('themes', { x: r.left, y: r.bottom })
+            }}
+          >
             {t(locale, 'menu.themes')}
           </button>
         </div>

@@ -414,6 +414,12 @@ body.indent-first-line #write p {
   -webkit-user-select: none;
 }
 
+#write .md-fences-lang-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
 #write .md-fences-lang-input {
   width: 120px;
   border: 1px solid transparent;
@@ -431,6 +437,49 @@ body.indent-first-line #write p {
   border-color: var(--primary-color);
   background: var(--bg-color);
   color: var(--text-color);
+}
+
+#write .md-fences-lang-suggest {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 4px);
+  min-width: 190px;
+  max-height: 220px;
+  overflow-y: auto;
+  background: var(--bg-color);
+  border: 1px solid var(--window-border);
+  border-radius: 6px;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.16);
+  padding: 4px;
+  z-index: 40;
+}
+
+#write .md-fences-lang-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--text-color);
+}
+
+#write .md-fences-lang-option:hover,
+#write .md-fences-lang-option.active {
+  background: var(--item-hover-bg-color);
+  color: var(--primary-color);
+}
+
+#write .md-fences-lang-option-id {
+  font-family: var(--monospace);
+  font-weight: 600;
+}
+
+#write .md-fences-lang-option-label {
+  font-size: 11px;
+  color: var(--control-text-color);
 }
 
 #write .md-fences-copy-btn {

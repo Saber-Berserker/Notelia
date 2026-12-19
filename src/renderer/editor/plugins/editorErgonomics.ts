@@ -4,7 +4,11 @@ import type { EditorView } from 'prosemirror-view'
 import type { AppSettings } from '@shared/types'
 import { markoraSchema } from '../schema'
 import { parseMarkdownToDoc, type MarkdownParseOptions } from '../markdown/parser'
-import { INLINE_MARK_EXIT_META, isCursorStrictlyInsideInlineDelimiter } from './cursorRevealPlugin'
+import {
+  INLINE_BOUNDARY_META,
+  INLINE_MARK_EXIT_META,
+  isCursorStrictlyInsideInlineDelimiter
+} from './cursorRevealPlugin'
 
 /**
  * H1 (Typora habit): Pressing Backspace at offset 0 of a heading downgrades it to a normal
@@ -405,6 +409,33 @@ export function createAutoPairPlugin(getSettings: () => AppSettings): Plugin {
           }
         }
 
+        // 2.5. T6 Smart Quotes (`smartQuote` setting: straight " / ' -> typographic “” / ‘’ live)
+        if (s.smartQuote && (text === '"' || text === "'")) {
+          const isOpen = rel === 0 || /[\s([{「『【（—–-]/.test(prevChar)
+          const openQ = text === '"' ? '“' : '‘'
+          const closeQ = text === '"' ? '”' : '’'
+
+          if (s.autoPairBrackets && nextChar === closeQ) {
+            view.dispatch(state.tr.setSelection(TextSelection.create(state.doc, from + 1)))
+            return true
+          }
+          if (
+            s.autoPairBrackets &&
+            isOpen &&
+            !WORD_CHAR_RE.test(prevChar) &&
+            ALLOW_AFTER_RE.test(nextChar)
+          ) {
+            const tr = state.tr.insertText(`${openQ}${closeQ}`, from, from)
+            tr.setSelection(TextSelection.create(tr.doc, from + 1))
+            view.dispatch(tr)
+            return true
+          }
+          const smartChar = isOpen && !WORD_CHAR_RE.test(prevChar) ? openQ : closeQ
+          const tr = state.tr.insertText(smartChar, from, from)
+          view.dispatch(tr)
+          return true
+        }
+
         // 3. Bracket & Quote auto-pairing (`autoPairBrackets`)
         if (s.autoPairBrackets) {
           // Skip over existing closing bracket/quote
@@ -510,7 +541,9 @@ export function createAutoPairBackspaceCommand(getSettings: () => AppSettings): 
       return true
     }
 
-    const isBracketPair = s.autoPairBrackets && BRACKET_PAIRS[prev] === next
+    const isBracketPair =
+      s.autoPairBrackets &&
+      (BRACKET_PAIRS[prev] === next || (prev === '“' && next === '”') || (prev === '‘' && next === '’'))
     const isMdPair = s.autoPairMarkdown && (prev === '`' || prev === '*' || prev === '~') && prev === next
 
     if (isBracketPair || isMdPair) {
@@ -521,4 +554,241 @@ export function createAutoPairBackspaceCommand(getSettings: () => AppSettings): 
     }
     return false
   }
+}
+
+const AUTO_REPARSE_META = 'markora-auto-reparse'
+
+interface AutoReparsePattern {
+  re: RegExp
+  delimLen: number
+  markType: MarkType
+  enabled: (s: AppSettings) => boolean
+}
+
+function getAutoReparsePatterns(): AutoReparsePattern[] {
+  return [
+    { re: /\*\*([^*\uFFFC]+)\*\*/g, delimLen: 2, markType: markoraSchema.marks.strong, enabled: () => true },
+    { re: /(?<!\*)\*([^*\uFFFC]+)\*(?!\*)/g, delimLen: 1, markType: markoraSchema.marks.em, enabled: () => true },
+    { re: /~~([^~\uFFFC]+)~~/g, delimLen: 2, markType: markoraSchema.marks.strike, enabled: () => true },
+    {
+      re: /==([^=\uFFFC]+)==/g,
+      delimLen: 2,
+      markType: markoraSchema.marks.highlight,
+      enabled: (s) => s.enableHighlight
+    },
+    { re: /`([^`\uFFFC]+)`/g, delimLen: 1, markType: markoraSchema.marks.code, enabled: () => true },
+    {
+      re: /\^([^\s^\uFFFC]+)\^/g,
+      delimLen: 1,
+      markType: markoraSchema.marks.superscript,
+      enabled: (s) => s.enableSuperscript
+    },
+    {
+      re: /(?<!~)~([^\s~\uFFFC]+)~(?!~)/g,
+      delimLen: 1,
+      markType: markoraSchema.marks.subscript,
+      enabled: (s) => s.enableSubscript
+    }
+  ]
+}
+
+const RAW_LINK_RE = /(?<!!)\[([^\]\uFFFC]+)\]\(([^)\s\uFFFC]+)\)/g
+
+/**
+ * T4 helper: Pressing Enter while the caret sits inside a complete raw `[text](url)`
+ * commits it into a clickable link mark right in place instead of splitting the raw syntax.
+ */
+export const handleRawLinkCommitOnEnterCommand: Command = (state, dispatch) => {
+  const { selection } = state
+  if (!selection.empty) return false
+  const { $from } = selection
+  if (!$from.parent.isTextblock || $from.parent.type.spec.code) return false
+
+  const parentStart = $from.start()
+  const rel = $from.parentOffset
+  const text = $from.parent.textBetween(0, $from.parent.content.size, '\uFFFC', '\uFFFC')
+
+  RAW_LINK_RE.lastIndex = 0
+  let m: RegExpExecArray | null
+  while ((m = RAW_LINK_RE.exec(text)) !== null) {
+    const mStart = m.index
+    const mEnd = m.index + m[0].length
+    if (rel > mStart && rel < mEnd) {
+      const replaceFrom = parentStart + mStart
+      const replaceTo = parentStart + mEnd
+      const outerMarks = state.doc.resolve(replaceFrom).marks()
+      if (outerMarks.some((mk) => mk.type === markoraSchema.marks.code || mk.type === markoraSchema.marks.link)) {
+        continue
+      }
+      if (!dispatch) return true
+      const linkMark = markoraSchema.marks.link.create({ href: m[2] })
+      const tr = state.tr
+        .replaceWith(replaceFrom, replaceTo, markoraSchema.text(m[1], linkMark.addToSet(outerMarks)))
+        .setStoredMarks(outerMarks)
+        .setMeta(INLINE_MARK_EXIT_META, true)
+        .setMeta(AUTO_REPARSE_META, true)
+      const afterPos = replaceFrom + m[1].length
+      tr.setSelection(TextSelection.create(tr.doc, afterPos))
+      dispatch(tr.scrollIntoView())
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * T3 + T4 Auto-Reparse Plugin:
+ * 1) T3: When deleting or editing a delimiter turns an unbalanced raw inline span back into
+ *    balanced Markdown (e.g. `**xyz*` -> delete left `*` -> `*xyz*`), immediately renders it
+ *    as the live inline mark (`<em>xyz</em>`) without disturbing normal auto-pair typing!
+ * 2) T4: When the caret leaves a completed raw `[text](url)` span (e.g. after `Ctrl+K` inline link
+ *    editing), converts it automatically into a live clickable link mark!
+ */
+export function createInlineAutoReparsePlugin(getSettings: () => AppSettings): Plugin {
+  return new Plugin({
+    appendTransaction(transactions, oldState, newState) {
+      if (
+        transactions.some(
+          (tr) =>
+            Boolean(tr.getMeta(AUTO_REPARSE_META)) ||
+            Boolean(tr.getMeta('history$')) ||
+            Boolean(tr.getMeta('markora-ephemeral-no-dirty')) ||
+            tr.getMeta('uiEvent') === 'paste'
+        )
+      ) {
+        return null
+      }
+
+      const anyDocChanged = transactions.some((tr) => tr.docChanged)
+      const s = getSettings()
+
+      // 1. T3: Re-parse balanced inline marks after deletions OR delimiter insertions at opening edge
+      if (anyDocChanged && newState.selection.empty) {
+        const $from = newState.selection.$from
+        if ($from.parent.isTextblock && !$from.parent.type.spec.code) {
+          const isDeletion = newState.doc.content.size < oldState.doc.content.size
+          const parentStart = $from.start()
+          const rel = $from.parentOffset
+          const text = $from.parent.textBetween(0, $from.parent.content.size, '\uFFFC', '\uFFFC')
+
+          for (const pat of getAutoReparsePatterns()) {
+            if (!pat.enabled(s)) continue
+            pat.re.lastIndex = 0
+            let m: RegExpExecArray | null
+            while ((m = pat.re.exec(text)) !== null) {
+              const mStart = m.index
+              const mEnd = m.index + m[0].length
+              const inner = m[1]
+              if (!inner) continue
+              // Only reparse the span the user is actively editing
+              if (rel < mStart || rel > mEnd) continue
+              // On insertion (not deletion), NEVER trigger while typing body text before an auto-paired closing delim;
+              // only trigger when user typed the opening delimiter at `mStart + delimLen` or closing delimiter at `mEnd`!
+              if (!isDeletion && rel !== mStart + pat.delimLen && rel !== mEnd) {
+                continue
+              }
+
+              const replaceFrom = parentStart + mStart
+              const replaceTo = parentStart + mEnd
+              const outerMarks = newState.doc.resolve(replaceFrom).marks()
+              if (outerMarks.some((mk) => mk.type === markoraSchema.marks.code || mk.type === pat.markType)) {
+                continue
+              }
+
+              const newMark = pat.markType.create()
+              const applied = newMark.addToSet(outerMarks)
+              const tr = newState.tr
+                .replaceWith(replaceFrom, replaceTo, markoraSchema.text(inner, applied))
+                .setMeta(AUTO_REPARSE_META, true)
+
+              const openEnd = mStart + pat.delimLen
+              const closeStart = mEnd - pat.delimLen
+              if (rel <= mStart) {
+                tr.setSelection(TextSelection.create(tr.doc, replaceFrom))
+                tr.setStoredMarks(outerMarks)
+                tr.setMeta(INLINE_BOUNDARY_META, { pos: replaceFrom, offset: 0 })
+              } else if (rel < openEnd) {
+                tr.setSelection(TextSelection.create(tr.doc, replaceFrom))
+                tr.setStoredMarks(outerMarks)
+                tr.setMeta(INLINE_BOUNDARY_META, { pos: replaceFrom, offset: rel - mStart })
+              } else if (rel === openEnd) {
+                tr.setSelection(TextSelection.create(tr.doc, replaceFrom))
+                tr.setStoredMarks(applied)
+                tr.setMeta(INLINE_BOUNDARY_META, { pos: replaceFrom, offset: pat.delimLen })
+              } else if (rel < closeStart) {
+                const insidePos = replaceFrom + (rel - openEnd)
+                tr.setSelection(TextSelection.create(tr.doc, insidePos))
+                tr.setStoredMarks(applied)
+              } else if (rel === closeStart) {
+                const endPos = replaceFrom + inner.length
+                tr.setSelection(TextSelection.create(tr.doc, endPos))
+                tr.setStoredMarks(applied)
+                tr.setMeta(INLINE_BOUNDARY_META, { pos: endPos, offset: 0 })
+              } else if (rel < mEnd) {
+                const endPos = replaceFrom + inner.length
+                tr.setSelection(TextSelection.create(tr.doc, endPos))
+                tr.setStoredMarks(outerMarks)
+                tr.setMeta(INLINE_BOUNDARY_META, { pos: endPos, offset: rel - closeStart })
+              } else {
+                const endPos = replaceFrom + inner.length
+                tr.setSelection(TextSelection.create(tr.doc, endPos))
+                tr.setStoredMarks(outerMarks)
+                tr.setMeta(INLINE_MARK_EXIT_META, true)
+              }
+              return tr
+            }
+          }
+        }
+      }
+
+      // 2. T4: Convert raw `[text](url)` once the caret moves outside the span
+      if (oldState.selection.empty && newState.selection.empty && oldState.selection.from !== newState.selection.from) {
+        let mappedOldPos = oldState.selection.from
+        for (const t of transactions) {
+          mappedOldPos = t.mapping.map(mappedOldPos)
+        }
+        mappedOldPos = Math.max(0, Math.min(mappedOldPos, newState.doc.content.size))
+        const $old = newState.doc.resolve(mappedOldPos)
+        if ($old.parent.isTextblock && !$old.parent.type.spec.code) {
+          const parentStart = $old.start()
+          const oldRel = $old.parentOffset
+          const text = $old.parent.textBetween(0, $old.parent.content.size, '\uFFFC', '\uFFFC')
+          RAW_LINK_RE.lastIndex = 0
+          let m: RegExpExecArray | null
+          while ((m = RAW_LINK_RE.exec(text)) !== null) {
+            const mStart = m.index
+            const mEnd = m.index + m[0].length
+            const absStart = parentStart + mStart
+            const absEnd = parentStart + mEnd
+            const wasInside = oldRel >= mStart && oldRel <= mEnd
+            const nowPos = newState.selection.from
+            const stillInside = nowPos > absStart && nowPos < absEnd
+            if (wasInside && !stillInside) {
+              const outerMarks = newState.doc.resolve(absStart).marks()
+              if (
+                outerMarks.some(
+                  (mk) => mk.type === markoraSchema.marks.code || mk.type === markoraSchema.marks.link
+                )
+              ) {
+                continue
+              }
+              const linkMark = markoraSchema.marks.link.create({ href: m[2] })
+              const tr = newState.tr
+                .replaceWith(absStart, absEnd, markoraSchema.text(m[1], linkMark.addToSet(outerMarks)))
+                .setMeta(AUTO_REPARSE_META, true)
+              const mappedNow = tr.mapping.map(nowPos)
+              tr.setSelection(TextSelection.create(tr.doc, Math.max(0, Math.min(mappedNow, tr.doc.content.size))))
+              if (nowPos >= absEnd) {
+                tr.setStoredMarks(outerMarks)
+                tr.setMeta(INLINE_MARK_EXIT_META, true)
+              }
+              return tr
+            }
+          }
+        }
+      }
+
+      return null
+    }
+  })
 }

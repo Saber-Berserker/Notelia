@@ -1,7 +1,8 @@
-import { Plugin, PluginKey, TextSelection, type Command, type EditorState } from 'prosemirror-state'
+import { NodeSelection, Plugin, PluginKey, TextSelection, type Command, type EditorState } from 'prosemirror-state'
 import { Decoration, DecorationSet, type EditorView } from 'prosemirror-view'
 import { Fragment, type Mark, type Node as PMNode } from 'prosemirror-model'
 import { markoraSchema } from '../schema'
+import { setPendingInlineMathEntryEdge } from '../nodeviews/richBlockNodeViews'
 
 export interface SearchQueryState {
   query: string
@@ -466,6 +467,15 @@ export const handleInlineBoundaryArrowRight: Command = (state, dispatch) => {
     }
   }
 
+  // T5: Stepping onto an inline_math node from the left enters inline TeX editing at start of formula
+  if ($from.nodeAfter?.type === markoraSchema.nodes.inline_math) {
+    if (dispatch) {
+      setPendingInlineMathEntryEdge('start')
+      dispatch(state.tr.setSelection(NodeSelection.create(doc, from)).scrollIntoView())
+    }
+    return true
+  }
+
   return false
 }
 
@@ -519,6 +529,17 @@ export const handleInlineBoundaryArrowLeft: Command = (state, dispatch) => {
       }
       return true
     }
+  }
+
+  // T5: Stepping onto an inline_math node from the right enters inline TeX editing at end of formula
+  if ($from.nodeBefore?.type === markoraSchema.nodes.inline_math) {
+    if (dispatch) {
+      setPendingInlineMathEntryEdge('end')
+      dispatch(
+        state.tr.setSelection(NodeSelection.create(doc, from - $from.nodeBefore.nodeSize)).scrollIntoView()
+      )
+    }
+    return true
   }
 
   return false

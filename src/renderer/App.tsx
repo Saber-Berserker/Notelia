@@ -3,6 +3,7 @@ import { FilePlus, FileText, Folder, FolderOpen } from 'lucide-react'
 import { DEFAULT_SETTINGS, SUPPORTED_IMPORT_EXTENSIONS } from '@shared/defaults'
 import { t } from '@shared/i18n'
 import { matchesKeyboardEvent, mergeKeyBindings } from '@shared/shortcuts'
+import { buildQuickMenuTemplate } from '@shared/quickMenus'
 import {
   classifyFileKind,
   collectInvolvedDriveRoots,
@@ -18,6 +19,7 @@ import {
 } from '@shared/workspacePaths'
 import type {
   AppSettings,
+  ContextMenuAnchor,
   DraftEntry,
   FileTreeNode,
   LineEnding,
@@ -1375,6 +1377,10 @@ export const App: React.FC = () => {
     if (isPreferencesMode) return
     const bindings = mergeKeyBindings(settings.keyBinding)
     const onKeyDown = (e: KeyboardEvent): void => {
+      const targetEl = e.target as HTMLElement | null
+      if (targetEl?.closest('[data-shortcut-recorder="true"]')) {
+        return
+      }
       if (e.key === 'Escape') {
         if (globalSearchOpen) {
           setGlobalSearchOpen(false)
@@ -1397,6 +1403,7 @@ export const App: React.FC = () => {
         ['Open Quickly', 'file:quick-open'],
         ['Save', 'file:save'],
         ['Save As', 'file:save-as'],
+        ['Close', 'file:close'],
         ['Preferences', 'app:preferences'],
         ['Find', 'edit:find'],
         ['Find and Replace', 'edit:replace'],
@@ -1455,103 +1462,44 @@ export const App: React.FC = () => {
     }
   }, [createNewDocument, dispatchCommand, findOpen, globalSearchOpen, isPreferencesMode, megaMenuOpen, settings, sourceMode])
 
-  // Unibody quick popup menus
-  const handleQuickMenuClick = async (menu: 'edit' | 'paragraph' | 'format' | 'view' | 'themes'): Promise<void> => {
+  // Unibody quick popup menus (multi-level hover-cascading submenus with live custom shortcuts)
+  const handleQuickMenuClick = async (
+    menu: 'edit' | 'paragraph' | 'format' | 'view' | 'themes',
+    anchor?: ContextMenuAnchor
+  ): Promise<void> => {
     const loc = settings.locale
     if (menu === 'themes') {
-      const picked = await window.markoraApi.system.showContextMenu([
-        ...themes.map((th) => ({
-          id: `theme:${th.id}`,
-          label: th.name,
-          type: 'checkbox' as const,
-          checked: settings.theme.toLowerCase() === th.id.toLowerCase()
-        })),
-        { id: 'sep', type: 'separator' as const },
-        { id: 'open-themes', label: t(loc, 'mega.openThemeFolder') }
-      ])
+      const picked = await window.markoraApi.system.showContextMenu(
+        [
+          ...themes.map((th) => ({
+            id: `theme:${th.id}`,
+            label: th.name,
+            type: 'checkbox' as const,
+            checked: settings.theme.toLowerCase() === th.id.toLowerCase()
+          })),
+          { id: 'sep', type: 'separator' as const },
+          { id: 'open-themes', label: t(loc, 'mega.openThemeFolder') }
+        ],
+        anchor
+      )
       if (picked === 'open-themes') await window.markoraApi.themes.openThemesFolder()
       else if (picked?.startsWith('theme:')) updateSettings({ theme: picked.slice(6) })
       return
     }
 
-    const itemsByMenu: Record<string, Array<{ id: string; label?: string; type?: 'separator' | 'checkbox' | 'normal'; checked?: boolean }>> = {
-      edit: [
-        { id: 'edit:undo', label: t(loc, 'undo') },
-        { id: 'edit:redo', label: t(loc, 'redo') },
-        { id: 's1', type: 'separator' },
-        { id: 'edit:select-all', label: t(loc, 'edit.selectAll') },
-        { id: 'edit:copy-markdown', label: t(loc, 'edit.copyAsMarkdown') },
-        { id: 'edit:copy-html', label: t(loc, 'edit.copyAsHtml') },
-        { id: 'edit:copy-plain', label: t(loc, 'edit.copyAsPlainText') },
-        { id: 'edit:paste-plain', label: t(loc, 'edit.pasteAsPlain') },
-        { id: 's2', type: 'separator' },
-        { id: 'edit:find', label: t(loc, 'edit.find') },
-        { id: 'edit:replace', label: t(loc, 'edit.findAndReplace') },
-        { id: 'sidebar:search', label: t(loc, 'edit.searchInFiles') }
-      ],
-      paragraph: [
-        { id: 'para:heading:1', label: t(loc, 'para.h1') },
-        { id: 'para:heading:2', label: t(loc, 'para.h2') },
-        { id: 'para:heading:3', label: t(loc, 'para.h3') },
-        { id: 'para:paragraph', label: t(loc, 'para.paragraph') },
-        { id: 's1', type: 'separator' },
-        { id: 'para:table', label: t(loc, 'para.table') },
-        { id: 'para:code-block', label: t(loc, 'para.codeFences') },
-        { id: 'para:math-block', label: t(loc, 'para.mathBlock') },
-        { id: 'para:diagram:mermaid', label: 'Mermaid Diagram' },
-        { id: 'para:diagram:flow', label: 'Flowchart Diagram' },
-        { id: 'para:diagram:sequence', label: 'Sequence Diagram' },
-        { id: 's2', type: 'separator' },
-        { id: 'para:blockquote', label: t(loc, 'para.quote') },
-        { id: 'para:alert:note', label: t(loc, 'para.alertNote') },
-        { id: 'para:alert:tip', label: t(loc, 'para.alertTip') },
-        { id: 'para:alert:warning', label: t(loc, 'para.alertWarning') },
-        { id: 's3', type: 'separator' },
-        { id: 'para:ordered-list', label: t(loc, 'para.orderedList') },
-        { id: 'para:bullet-list', label: t(loc, 'para.unorderedList') },
-        { id: 'para:task-list', label: t(loc, 'para.taskList') },
-        { id: 's4', type: 'separator' },
-        { id: 'para:hr', label: t(loc, 'para.hr') },
-        { id: 'para:toc', label: t(loc, 'para.toc') },
-        { id: 'para:yaml', label: t(loc, 'para.yaml') },
-        { id: 'para:footnote', label: t(loc, 'para.footnote') },
-        { id: 'para:html-block', label: t(loc, 'para.htmlBlock') }
-      ],
-      format: [
-        { id: 'fmt:strong', label: t(loc, 'fmt.strong') },
-        { id: 'fmt:em', label: t(loc, 'fmt.emphasis') },
-        { id: 'fmt:underline', label: t(loc, 'fmt.underline') },
-        { id: 'fmt:code', label: t(loc, 'fmt.code') },
-        { id: 'fmt:inline-math', label: t(loc, 'fmt.inlineMath') },
-        { id: 'fmt:strike', label: t(loc, 'fmt.strike') },
-        { id: 'fmt:highlight', label: t(loc, 'fmt.highlight') },
-        { id: 'fmt:sup', label: t(loc, 'fmt.superscript') },
-        { id: 'fmt:sub', label: t(loc, 'fmt.subscript') },
-        { id: 's1', type: 'separator' },
-        { id: 'fmt:link', label: t(loc, 'fmt.hyperlink') },
-        { id: 'fmt:image', label: t(loc, 'fmt.image') },
-        { id: 's2', type: 'separator' },
-        { id: 'fmt:clear', label: t(loc, 'fmt.clearFormat') }
-      ],
-      view: [
-        { id: 'view:toggle-sidebar', label: t(loc, 'view.toggleSidebar'), type: 'checkbox', checked: settings.showSidebar },
-        { id: 'view:outline', label: t(loc, 'view.outline') },
-        { id: 'view:articles', label: t(loc, 'view.articles') },
-        { id: 'view:file-tree', label: t(loc, 'view.fileTree') },
-        { id: 's1', type: 'separator' },
-        { id: 'view:source-mode', label: t(loc, 'view.sourceMode'), type: 'checkbox', checked: sourceMode },
-        { id: 'view:focus-mode', label: t(loc, 'view.focusMode'), type: 'checkbox', checked: settings.isFocusMode },
-        { id: 'view:typewriter-mode', label: t(loc, 'view.typewriterMode'), type: 'checkbox', checked: settings.isTypeWriterMode },
-        { id: 'view:readonly-mode', label: t(loc, 'view.readonlyMode'), type: 'checkbox', checked: settings.readonlyMode },
-        { id: 's2', type: 'separator' },
-        { id: 'view:status-bar', label: t(loc, 'view.statusBar'), type: 'checkbox', checked: settings.showStatusBar },
-        { id: 'view:toolbar', label: t(loc, 'view.toolbar'), type: 'checkbox', checked: settings.showToolbar },
-        { id: 'view:always-on-top', label: t(loc, 'view.alwaysOnTop'), type: 'checkbox', checked: settings.alwaysOnTop },
-        { id: 'view:devtools', label: t(loc, 'view.devTools') }
-      ]
-    }
+    const bindings = mergeKeyBindings(settings.keyBinding)
+    const items = buildQuickMenuTemplate(menu, loc, bindings, {
+      showSidebar: settings.showSidebar,
+      sourceMode,
+      isFocusMode: settings.isFocusMode,
+      isTypeWriterMode: settings.isTypeWriterMode,
+      readonlyMode: settings.readonlyMode,
+      showStatusBar: settings.showStatusBar,
+      showToolbar: settings.showToolbar,
+      alwaysOnTop: settings.alwaysOnTop
+    })
 
-    const picked = await window.markoraApi.system.showContextMenu(itemsByMenu[menu])
+    const picked = await window.markoraApi.system.showContextMenu(items, anchor)
     if (!picked) return
     if (picked === 'view:devtools') {
       await window.markoraApi.window.toggleDevTools()
@@ -2025,7 +1973,7 @@ export const App: React.FC = () => {
             setMegaMenuSection('open')
             setMegaMenuOpen((v) => !v)
           }}
-          onQuickMenuClick={(m) => void handleQuickMenuClick(m)}
+          onQuickMenuClick={(m, anchor) => void handleQuickMenuClick(m, anchor)}
           onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
           onToggleAlwaysOnTop={() => void window.markoraApi.window.setAlwaysOnTop(!settings.alwaysOnTop)}
           onMinimize={() => void window.markoraApi.window.minimize()}

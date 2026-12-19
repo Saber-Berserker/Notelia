@@ -2,7 +2,7 @@ import { EditorView as PMView, type NodeView } from 'prosemirror-view'
 import type { Node as PMNode } from 'prosemirror-model'
 import { AllSelection, Selection, TextSelection } from 'prosemirror-state'
 import type { AppSettings } from '@shared/types'
-import type { MountedCodeMirrorBlock } from './codeBlockCmRuntime'
+import type { CodeLangSuggestion, MountedCodeMirrorBlock } from './codeBlockCmRuntime'
 
 type CodeBlockRuntimeModule = typeof import('./codeBlockCmRuntime')
 
@@ -64,6 +64,37 @@ export function handleFocusedCodeBlockSelectAll(): boolean {
   return false
 }
 
+/**
+ * Routes editor line/block actions (`move-up`, `move-down`, `select-line`, `select-word`, `delete-block`, `indent`, `outdent`)
+ * into whichever WYSIWYG CodeMirror 6 code block currently owns keyboard focus.
+ */
+export function handleFocusedCodeBlockAction(
+  action: 'move-up' | 'move-down' | 'select-line' | 'select-word' | 'delete-block' | 'indent' | 'outdent'
+): boolean {
+  for (const view of activeCodeViews) {
+    if (view.handleCodeAction(action)) return true
+  }
+  return false
+}
+
+const FALLBACK_LANG_SUGGESTIONS: CodeLangSuggestion[] = [
+  { id: 'javascript', label: 'JavaScript' },
+  { id: 'typescript', label: 'TypeScript' },
+  { id: 'python', label: 'Python' },
+  { id: 'bash', label: 'Bash / Shell' },
+  { id: 'json', label: 'JSON' },
+  { id: 'html', label: 'HTML' },
+  { id: 'css', label: 'CSS' },
+  { id: 'sql', label: 'SQL' },
+  { id: 'java', label: 'Java' },
+  { id: 'cpp', label: 'C++' },
+  { id: 'go', label: 'Go' },
+  { id: 'rust', label: 'Rust' },
+  { id: 'yaml', label: 'YAML' },
+  { id: 'markdown', label: 'Markdown' },
+  { id: 'mermaid', label: 'Mermaid Diagram' }
+]
+
 export class CodeBlockNodeView implements NodeView {
   dom: HTMLElement
   private node: PMNode
@@ -73,6 +104,9 @@ export class CodeBlockNodeView implements NodeView {
   private readonly cmHost: HTMLElement
   private readonly fallbackPre: HTMLPreElement
   private readonly langInput: HTMLInputElement
+  private readonly langSuggestEl: HTMLElement
+  private suggestions: CodeLangSuggestion[] = []
+  private activeSuggestIdx = -1
   private cmBlock: MountedCodeMirrorBlock | null = null
   private pendingSelection: { anchor: number; head: number } | null = null
   private pendingFocus = false
@@ -125,16 +159,27 @@ export class CodeBlockNodeView implements NodeView {
       }, 1200)
     })
 
+    const langWrap = document.createElement('div')
+    langWrap.className = 'md-fences-lang-wrap'
+
     this.langInput = document.createElement('input')
     this.langInput.type = 'text'
     this.langInput.className = 'md-fences-lang-input'
     this.langInput.placeholder = 'language'
+    this.langInput.autocomplete = 'off'
+    this.langInput.spellcheck = false
     this.langInput.value = initLang
 
-    const commitLang = (): void => {
+    this.langSuggestEl = document.createElement('div')
+    this.langSuggestEl.className = 'md-fences-lang-suggest'
+    this.langSuggestEl.setAttribute('data-testid', 'code-lang-suggest')
+    this.langSuggestEl.style.display = 'none'
+
+    const commitLang = (forcedLang?: string): void => {
       const pos = this.getPos()
       if (pos === undefined) return
-      const nextLang = this.langInput.value.trim()
+      const nextLang = (forcedLang !== undefined ? forcedLang : this.langInput.value).trim()
+      this.langInput.value = nextLang
       if (String(this.node.attrs.language || '') !== nextLang) {
         const tr = this.view.state.tr.setNodeMarkup(pos, undefined, {
           ...this.node.attrs,
@@ -146,21 +191,122 @@ export class CodeBlockNodeView implements NodeView {
       this.cmBlock?.applyLanguage(nextLang)
     }
 
+    const hideSuggestions = (): void => {
+      this.suggestions = []
+      this.activeSuggestIdx = -1
+      this.langSuggestEl.style.display = 'none'
+      this.langSuggestEl.innerHTML = ''
+    }
+
+    const renderSuggestions = (query: string): void => {
+      const list = runtimeModule
+        ? runtimeModule.suggestCodeMirrorLanguages(query, 10)
+        : FALLBACK_LANG_SUGGESTIONS.filter(
+            (s) =>
+              !query.trim() ||
+              s.id.includes(query.trim().toLowerCase()) ||
+              s.label.toLowerCase().includes(query.trim().toLowerCase())
+          ).slice(0, 10)
+      this.suggestions = list
+      if (list.length === 0) {
+        hideSuggestions()
+        return
+      }
+      this.activeSuggestIdx = Math.max(0, Math.min(this.activeSuggestIdx, list.length - 1))
+      this.langSuggestEl.innerHTML = ''
+      list.forEach((item, idx) => {
+        const opt = document.createElement('div')
+        opt.className = `md-fences-lang-option${idx === this.activeSuggestIdx ? ' active' : ''}`
+        opt.setAttribute('data-lang-id', item.id)
+
+        const idSpan = document.createElement('span')
+        idSpan.className = 'md-fences-lang-option-id'
+        idSpan.textContent = item.id
+        const labelSpan = document.createElement('span')
+        labelSpan.className = 'md-fences-lang-option-label'
+        labelSpan.textContent = item.label
+
+        opt.appendChild(idSpan)
+        opt.appendChild(labelSpan)
+        opt.addEventListener('mousedown', (ev) => {
+          ev.preventDefault()
+          ev.stopPropagation()
+          commitLang(item.id)
+          hideSuggestions()
+          if (this.cmBlock) this.cmBlock.focus()
+          else this.pendingFocus = true
+        })
+        this.langSuggestEl.appendChild(opt)
+      })
+      this.langSuggestEl.style.display = 'block'
+    }
+
+    const updateActiveOptionDom = (): void => {
+      const children = this.langSuggestEl.querySelectorAll('.md-fences-lang-option')
+      children.forEach((el, i) => {
+        el.classList.toggle('active', i === this.activeSuggestIdx)
+        if (i === this.activeSuggestIdx) {
+          el.scrollIntoView({ block: 'nearest' })
+        }
+      })
+    }
+
+    this.langInput.addEventListener('focus', () => {
+      this.activeSuggestIdx = 0
+      renderSuggestions(this.langInput.value)
+      if (!runtimeModule) {
+        void loadCodeBlockRuntime().then(() => {
+          if (!this.destroyed && document.activeElement === this.langInput) {
+            renderSuggestions(this.langInput.value)
+          }
+        })
+      }
+    })
     this.langInput.addEventListener('input', () => {
+      this.activeSuggestIdx = 0
+      renderSuggestions(this.langInput.value)
       this.cmBlock?.applyLanguage(this.langInput.value.trim())
     })
-    this.langInput.addEventListener('change', commitLang)
+    this.langInput.addEventListener('change', () => commitLang())
+    this.langInput.addEventListener('blur', () => {
+      commitLang()
+      hideSuggestions()
+    })
     this.langInput.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowDown' && this.suggestions.length > 0) {
+        e.preventDefault()
+        this.activeSuggestIdx = (this.activeSuggestIdx + 1) % this.suggestions.length
+        updateActiveOptionDom()
+        return
+      }
+      if (e.key === 'ArrowUp' && this.suggestions.length > 0) {
+        e.preventDefault()
+        this.activeSuggestIdx = (this.activeSuggestIdx - 1 + this.suggestions.length) % this.suggestions.length
+        updateActiveOptionDom()
+        return
+      }
+      if ((e.key === 'Enter' || e.key === 'Tab') && this.suggestions.length > 0 && this.activeSuggestIdx >= 0) {
+        e.preventDefault()
+        const picked = this.suggestions[this.activeSuggestIdx]
+        commitLang(picked ? picked.id : undefined)
+        hideSuggestions()
+        if (this.cmBlock) this.cmBlock.focus()
+        else this.pendingFocus = true
+        return
+      }
       if (e.key === 'Enter' || e.key === 'Escape') {
         e.preventDefault()
-        commitLang()
+        if (e.key === 'Enter') commitLang()
+        hideSuggestions()
         if (this.cmBlock) this.cmBlock.focus()
         else this.pendingFocus = true
       }
     })
 
+    langWrap.appendChild(this.langInput)
+    langWrap.appendChild(this.langSuggestEl)
     footerBar.appendChild(copyBtn)
-    footerBar.appendChild(this.langInput)
+    footerBar.appendChild(langWrap)
     this.dom.appendChild(footerBar)
 
     activeCodeViews.add(this)
@@ -191,7 +337,7 @@ export class CodeBlockNodeView implements NodeView {
       },
       onEscape: (unit, dir) => this.handleEscape(unit, dir),
       onExitAfter: () => this.exitToParagraphAfter(),
-      onDeleteIfEmpty: () => this.deleteIfEmpty(),
+      onUnwrapToParagraph: (preservedText) => this.unwrapToParagraph(preservedText),
       onSelectAllDocument: () => this.escalateSelectAllToDocument()
     })
     if (this.pendingSelection) {
@@ -239,6 +385,13 @@ export class CodeBlockNodeView implements NodeView {
     return true
   }
 
+  handleCodeAction(
+    action: 'move-up' | 'move-down' | 'select-line' | 'select-word' | 'delete-block' | 'indent' | 'outdent'
+  ): boolean {
+    if (this.destroyed || !this.cmBlock || !this.cmBlock.isFocused()) return false
+    return this.cmBlock.execAction(action)
+  }
+
   private escalateSelectAllToDocument(): boolean {
     if (this.destroyed) return false
     if (this.cmBlock) {
@@ -250,11 +403,17 @@ export class CodeBlockNodeView implements NodeView {
     return true
   }
 
-  private deleteIfEmpty(): boolean {
+  /**
+   * T14 (Typora `Fences.onKeyDown`): Backspace at (line 1, col 0) of a 1-line code block
+   * unwraps the code fence into a normal paragraph while preserving its text content!
+   */
+  private unwrapToParagraph(preservedText: string): boolean {
     const pos = this.getPos()
     if (pos === undefined) return false
     const { state } = this.view
-    const paragraph = state.schema.nodes.paragraph.create()
+    const paragraph = preservedText
+      ? state.schema.nodes.paragraph.create(null, [state.schema.text(preservedText)])
+      : state.schema.nodes.paragraph.create()
     const tr = state.tr.replaceWith(pos, pos + this.node.nodeSize, paragraph)
     tr.setSelection(TextSelection.create(tr.doc, pos + 1))
     this.view.dispatch(tr.scrollIntoView())

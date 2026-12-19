@@ -140,7 +140,7 @@ const api: MarkoraApi = {
     readClipboard: () => ipcRenderer.invoke('system:read-clipboard'),
     registerExplorerNewMarkdown: (enable) => ipcRenderer.invoke('system:register-win-new-md', enable),
     updateMenuState: (state) => ipcRenderer.invoke('system:update-menu-state', state),
-    showContextMenu: (items) => ipcRenderer.invoke('system:show-context-menu', items)
+    showContextMenu: (items, anchor) => ipcRenderer.invoke('system:show-context-menu', items, anchor)
   }
 }
 

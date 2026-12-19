@@ -610,34 +610,49 @@ export function registerIpcHandlers(services: ServiceRegistry): void {
       items: Array<{
         id: string
         label?: string
-        type?: 'separator' | 'checkbox' | 'normal'
+        type?: 'separator' | 'checkbox' | 'normal' | 'submenu'
         checked?: boolean
         enabled?: boolean
         accelerator?: string
-      }>
+        submenu?: Array<unknown>
+      }>,
+      anchor?: { x: number; y: number }
     ) => {
       return new Promise<string | null>((resolve) => {
         let resolved = false
-        const menu = Menu.buildFromTemplate(
-          items.map((item) =>
-            item.type === 'separator'
-              ? { type: 'separator' }
-              : {
-                  label: item.label || item.id,
-                  type: item.type === 'checkbox' ? 'checkbox' : 'normal',
-                  checked: item.checked,
-                  enabled: item.enabled ?? true,
-                  accelerator: item.accelerator,
-                  click: () => {
-                    resolved = true
-                    resolve(item.id)
-                  }
-                }
-          )
-        )
+        const buildTemplate = (
+          list: typeof items
+        ): Electron.MenuItemConstructorOptions[] =>
+          list.map((item) => {
+            if (item.type === 'separator') {
+              return { type: 'separator' }
+            }
+            if (item.submenu && item.submenu.length > 0) {
+              return {
+                label: item.label || item.id,
+                enabled: item.enabled ?? true,
+                submenu: buildTemplate(item.submenu as typeof items)
+              }
+            }
+            return {
+              label: item.label || item.id,
+              type: item.type === 'checkbox' ? 'checkbox' : 'normal',
+              checked: item.checked,
+              enabled: item.enabled ?? true,
+              accelerator: item.accelerator,
+              click: () => {
+                resolved = true
+                resolve(item.id)
+              }
+            }
+          })
+        const menu = Menu.buildFromTemplate(buildTemplate(items))
         const win = senderWindow(evt) || undefined
         menu.popup({
           window: win,
+          ...(anchor && Number.isFinite(anchor.x) && Number.isFinite(anchor.y)
+            ? { x: Math.round(anchor.x), y: Math.round(anchor.y) }
+            : {}),
           callback: () => {
             if (!resolved) resolve(null)
           }

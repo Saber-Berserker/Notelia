@@ -1,7 +1,9 @@
 import { describe, it, expect } from 'vitest'
-import { AllSelection, EditorState, TextSelection } from 'prosemirror-state'
+import { AllSelection, EditorState, NodeSelection, TextSelection } from 'prosemirror-state'
 import { DecorationSet } from 'prosemirror-view'
-import { DEFAULT_SETTINGS } from '@shared/defaults'
+import { DEFAULT_KEY_BINDINGS, DEFAULT_SETTINGS } from '@shared/defaults'
+import { buildQuickMenuTemplate } from '@shared/quickMenus'
+import { formatKeyboardEventToShortcut, matchesKeyboardEvent, mergeKeyBindings } from '@shared/shortcuts'
 import { markoraSchema } from '@renderer/editor/schema'
 import {
   createCursorRevealPlugin,
@@ -35,10 +37,32 @@ import {
 import {
   createAutoPairBackspaceCommand,
   createAutoPairPlugin,
+  createInlineAutoReparsePlugin,
   handleHeadingStartBackspaceCommand,
+  handleRawLinkCommitOnEnterCommand,
   looksLikeMarkdownText,
   pasteMarkdownPlainText
 } from '@renderer/editor/plugins/editorErgonomics'
+import {
+  clearAllInlineFormat,
+  deleteCurrentBlockCommand,
+  findWordRangeAtPos,
+  handleBlockquoteStartBackspaceCommand,
+  handleStandaloneParagraphOutdentCommand,
+  handleTableCellLineBreakCommand,
+  handleTableEnterMoveBelowCommand,
+  handleTableTabNextOrAddRowCommand,
+  insertSmartLinkInline,
+  insertTable,
+  insertTaskList,
+  moveCurrentBlockCommand,
+  selectCurrentLineCommand,
+  selectCurrentWordCommand,
+  setHeading,
+  smartToggleInlineMark,
+  toggleBulletList,
+  toggleOrderedList
+} from '@renderer/editor/commands'
 import {
   buildClipboardPayload,
   buildCurrentBlockClipboardPayload,
@@ -49,6 +73,7 @@ import {
 import {
   loadCodeMirrorLanguage,
   matchCodeMirrorLanguageDescription,
+  suggestCodeMirrorLanguages,
   toggleCodeBlockComment
 } from '@renderer/editor/nodeviews/codeBlockCmRuntime'
 import { EditorState as CMState } from '@codemirror/state'
@@ -1395,5 +1420,274 @@ describe('Round 16: List Tab Continuation, No-CodeIndented Round-Trip, Visual Li
       ).toBe(true)
       expect(s.doc.firstChild?.textContent).toBe(expectedAfterBs)
     }
+  })
+})
+
+describe('Round 17 Typora Parity (T1-T16, Custom Shortcuts, Cascading Menus)', () => {
+  it('T1 + T2: smartToggleInlineMark formats whole word on empty caret (Latin & CJK) and clearAllInlineFormat clears whole block', () => {
+    const doc = parseMarkdownToDoc('hello world 你好世界')
+    let state = EditorState.create({ doc })
+    // Place caret inside `hello` (`he|llo`, pos = 3)
+    state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, 3)))
+    const toggleBold = smartToggleInlineMark(markoraSchema.marks.strong, () => 'zh-CN')
+    expect(toggleBold(state, (tr) => (state = state.apply(tr)))).toBe(true)
+    expect(serializeDocToMarkdown(state.doc).trim()).toBe('**hello** world 你好世界')
+    // Second Ctrl+B inside bold word removes bold cleanly!
+    expect(toggleBold(state, (tr) => (state = state.apply(tr)))).toBe(true)
+    expect(serializeDocToMarkdown(state.doc).trim()).toBe('hello world 你好世界')
+
+    // CJK word segmentation via Intl.Segmenter
+    const cjkWord = findWordRangeAtPos(state.doc, 14, 'zh-CN')
+    expect(cjkWord).not.toBeNull()
+    expect(state.doc.textBetween(cjkWord!.from, cjkWord!.to).length).toBeGreaterThanOrEqual(1)
+
+    // T2: clearAllInlineFormat on empty caret clears ALL inline marks across the current block!
+    let rich = EditorState.create({ doc: parseMarkdownToDoc('**bold** and *italic* and `code`') })
+    rich = rich.apply(rich.tr.setSelection(TextSelection.create(rich.doc, 2)))
+    expect(clearAllInlineFormat()(rich, (tr) => (rich = rich.apply(tr)))).toBe(true)
+    expect(serializeDocToMarkdown(rich.doc).trim()).toBe('bold and italic and code')
+  })
+
+  it('T3: deleting left delimiter of **xyz* immediately re-parses balanced *xyz* into italic (never prematurely matching **xyz*)', () => {
+    const reveal = createCursorRevealPlugin(() => ({ expandSimpleBlock: false }))
+    const autoReparse = createInlineAutoReparsePlugin(() => DEFAULT_SETTINGS)
+    let state = EditorState.create({
+      doc: parseMarkdownToDoc('**xyz**'),
+      plugins: [reveal, autoReparse]
+    })
+    // Caret at right edge `**xyz**|` (pos = 4) -> Backspace unwraps to raw `**xyz*`
+    state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, 4)))
+    expect(handleInlineDelimiterBackspaceCommand(state, (tr) => (state = state.apply(tr)))).toBe(true)
+    expect(state.doc.firstChild?.textContent).toBe('**xyz*')
+    // Must NOT prematurely render italic while unbalanced `**xyz*`!
+    expect(state.doc.rangeHasMark(1, state.doc.firstChild!.content.size + 1, markoraSchema.marks.em)).toBe(false)
+
+    // Delete 1st `*` at left (pos 1..2) -> `*xyz*` -> auto-reparses into live `<em>xyz</em>`!
+    const delLeftTr = state.tr.delete(1, 2)
+    delLeftTr.setSelection(TextSelection.create(delLeftTr.doc, 1))
+    state = state.apply(delLeftTr)
+    expect(serializeDocToMarkdown(state.doc).trim()).toBe('*xyz*')
+    expect(state.doc.firstChild?.firstChild?.marks.map((m) => m.type.name)).toEqual(['em'])
+  })
+
+  it('T4: pure Typora Ctrl+K inline link (auto-fills URL clipboard, commits on Enter or leaving span, toggles OFF inside link)', () => {
+    const autoReparse = createInlineAutoReparsePlugin(() => DEFAULT_SETTINGS)
+    // 1. Selected text + URL clipboard -> immediate clickable link
+    let s1 = EditorState.create({ doc: parseMarkdownToDoc('Click Notelia now'), plugins: [autoReparse] })
+    s1 = s1.apply(s1.tr.setSelection(TextSelection.create(s1.doc, 7, 14)))
+    expect(insertSmartLinkInline('https://notelia.app')(s1, (tr) => (s1 = s1.apply(tr)))).toBe(true)
+    expect(serializeDocToMarkdown(s1.doc).trim()).toBe('Click [Notelia](https://notelia.app) now')
+
+    // Toggle OFF when caret is inside link
+    s1 = s1.apply(s1.tr.setSelection(TextSelection.create(s1.doc, 10)))
+    expect(insertSmartLinkInline('')(s1, (tr) => (s1 = s1.apply(tr)))).toBe(true)
+    expect(serializeDocToMarkdown(s1.doc).trim()).toBe('Click Notelia now')
+
+    // 2. Empty caret + URL clipboard -> inserts `[|](https://notelia.app)`, typing `Docs` + Enter commits live link!
+    let s2 = EditorState.create({ doc: parseMarkdownToDoc(''), plugins: [autoReparse] })
+    expect(insertSmartLinkInline('https://notelia.app')(s2, (tr) => (s2 = s2.apply(tr)))).toBe(true)
+    expect(s2.doc.firstChild?.textContent).toBe('[](https://notelia.app)')
+    expect(s2.selection.from).toBe(2) // inside `[]`
+    s2 = s2.apply(s2.tr.insertText('Docs'))
+    expect(s2.doc.firstChild?.textContent).toBe('[Docs](https://notelia.app)')
+    expect(handleRawLinkCommitOnEnterCommand(s2, (tr) => (s2 = s2.apply(tr)))).toBe(true)
+    expect(serializeDocToMarkdown(s2.doc).trim()).toBe('[Docs](https://notelia.app)')
+    expect(s2.doc.firstChild?.firstChild?.marks.map((m) => m.type.name)).toEqual(['link'])
+  })
+
+  it('T5: ArrowRight and ArrowLeft onto inline_math select it for inline TeX editing', () => {
+    const doc = parseMarkdownToDoc('a $x^2$ b')
+    let state = createTestState(doc)
+    // Pos 3 sits right before inline_math (`a |$x^2$ b`)
+    state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, 3)))
+    expect(handleInlineBoundaryArrowRight(state, (tr) => (state = state.apply(tr)))).toBe(true)
+    expect(state.selection instanceof NodeSelection).toBe(true)
+    expect((state.selection as NodeSelection).node.type.name).toBe('inline_math')
+
+    // Pos 4 sits right after inline_math (`a $x^2$| b`)
+    let s2 = createTestState(doc)
+    s2 = s2.apply(s2.tr.setSelection(TextSelection.create(s2.doc, 4)))
+    expect(handleInlineBoundaryArrowLeft(s2, (tr) => (s2 = s2.apply(tr)))).toBe(true)
+    expect(s2.selection instanceof NodeSelection).toBe(true)
+    expect((s2.selection as NodeSelection).node.type.name).toBe('inline_math')
+  })
+
+  it('T6: live enableAutoLink, remapUnicodePunctuation (》 / · / ＃), and smartQuote triggers', () => {
+    const runTextInput = (state: EditorState, text: string): EditorState => {
+      let cur = state
+      const fakeView = {
+        get state() {
+          return cur
+        },
+        dispatch(tr: ReturnType<EditorState['tr']['insertText']>) {
+          cur = cur.apply(tr)
+        }
+      }
+      for (const p of cur.plugins) {
+        const handler = p.props.handleTextInput
+        if (handler && handler.call(p, fakeView as never, cur.selection.from, cur.selection.to, text, () => cur.tr)) {
+          return cur
+        }
+      }
+      return cur.apply(cur.tr.insertText(text))
+    }
+
+    const typeAll = (init: EditorState, str: string): EditorState => {
+      let cur = init
+      for (const ch of str) cur = runTextInput(cur, ch)
+      return cur
+    }
+
+    // AutoLink
+    let sLink = EditorState.create({
+      doc: parseMarkdownToDoc(''),
+      plugins: [buildMarkoraInputRules(() => ({ ...DEFAULT_SETTINGS, enableAutoLink: true }))]
+    })
+    sLink = typeAll(sLink, 'Visit https://example.com ')
+    expect(serializeDocToMarkdown(sLink.doc)).toContain('[https://example.com](https://example.com) ')
+
+    // Unicode punctuation remap: `》 ` -> blockquote, `· ` -> bullet list, `＃＃ ` -> H2
+    const uniPlugins = [buildMarkoraInputRules(() => ({ ...DEFAULT_SETTINGS, remapUnicodePunctuation: true }))]
+    const sQuote = typeAll(EditorState.create({ doc: parseMarkdownToDoc(''), plugins: uniPlugins }), '》 引用内容')
+    expect(sQuote.doc.firstChild?.type.name).toBe('blockquote')
+
+    const sBullet = typeAll(EditorState.create({ doc: parseMarkdownToDoc(''), plugins: uniPlugins }), '· 列表项')
+    expect(sBullet.doc.firstChild?.type.name).toBe('bullet_list')
+
+    const sHead = typeAll(EditorState.create({ doc: parseMarkdownToDoc(''), plugins: uniPlugins }), '＃＃ 二级标题')
+    expect(sHead.doc.firstChild?.type.name).toBe('heading')
+    expect(sHead.doc.firstChild?.attrs.level).toBe(2)
+
+    // SmartQuote when enabled (`"hi"` -> `“hi”`)
+    let sSmart = EditorState.create({
+      doc: parseMarkdownToDoc(''),
+      plugins: [createAutoPairPlugin(() => ({ ...DEFAULT_SETTINGS, smartQuote: true, autoPairBrackets: true }))]
+    })
+    sSmart = typeAll(sSmart, '"hi"')
+    expect(sSmart.doc.firstChild?.textContent).toBe('“hi”')
+  })
+
+  it('T7 + T8: Table Enter moves below, Alt+Enter inserts <br/> cleanly, and last-cell Tab appends a new row', () => {
+    let state = EditorState.create({ doc: parseMarkdownToDoc('') })
+    expect(insertTable(2, 2)(state, (tr) => (state = state.apply(tr)))).toBe(true)
+    // Put caret in header col 1 (`Column 1`)
+    const table = state.doc.firstChild!
+    expect(table.type.name).toBe('table')
+    expect(table.childCount).toBe(2)
+
+    // Jump to row 0 col 0 text end
+    state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, 4)))
+    // T7: Enter moves directly into row 1 col 0!
+    expect(handleTableEnterMoveBelowCommand(state, (tr) => (state = state.apply(tr)))).toBe(true)
+    state = state.apply(state.tr.insertText('line1'))
+    // T7: Excel Alt+Enter (`handleTableCellLineBreakCommand`) inserts `<br/>` inside cell!
+    expect(handleTableCellLineBreakCommand(state, (tr) => (state = state.apply(tr)))).toBe(true)
+    state = state.apply(state.tr.insertText('line2'))
+    expect(serializeDocToMarkdown(state.doc)).toContain('line1<br/>line2')
+
+    // T8: Tab from row 1 col 0 -> row 1 col 1 -> Tab again on VERY LAST cell appends row 2 automatically!
+    expect(handleTableTabNextOrAddRowCommand(state, (tr) => (state = state.apply(tr)))).toBe(true)
+    expect(state.doc.firstChild?.childCount).toBe(2)
+    expect(handleTableTabNextOrAddRowCommand(state, (tr) => (state = state.apply(tr)))).toBe(true)
+    expect(state.doc.firstChild?.childCount).toBe(3)
+  })
+
+  it('T9 + T10 + T11 + T12 + T15 + T16: toggles, standalone unindent, doc-start blockquote unwrap, move blocks, lang suggest, line/word/delete', () => {
+    // T9: Heading toggle & list in-place conversion + second-press unwrap
+    let s9 = EditorState.create({ doc: parseMarkdownToDoc('Hello') })
+    s9 = s9.apply(s9.tr.setSelection(TextSelection.create(s9.doc, 2)))
+    expect(setHeading(2)(s9, (tr) => (s9 = s9.apply(tr)))).toBe(true)
+    expect(s9.doc.firstChild?.type.name).toBe('heading')
+    expect(setHeading(2)(s9, (tr) => (s9 = s9.apply(tr)))).toBe(true)
+    expect(s9.doc.firstChild?.type.name).toBe('paragraph')
+
+    expect(toggleBulletList()(s9, (tr) => (s9 = s9.apply(tr)))).toBe(true)
+    expect(s9.doc.firstChild?.type.name).toBe('bullet_list')
+    expect(toggleOrderedList()(s9, (tr) => (s9 = s9.apply(tr)))).toBe(true)
+    expect(s9.doc.firstChild?.type.name).toBe('ordered_list')
+    expect(insertTaskList()(s9, (tr) => (s9 = s9.apply(tr)))).toBe(true)
+    expect(s9.doc.firstChild?.type.name).toBe('task_list')
+    expect(s9.doc.textContent).toBe('Hello')
+    expect(insertTaskList()(s9, (tr) => (s9 = s9.apply(tr)))).toBe(true)
+    expect(s9.doc.firstChild?.type.name).toBe('paragraph')
+
+    // T10: Shift+Tab strips leading spaces / tab on standalone paragraph
+    let s10 = EditorState.create({ doc: parseMarkdownToDoc('    indented') })
+    s10 = s10.apply(s10.tr.setSelection(TextSelection.create(s10.doc, 5)))
+    expect(handleStandaloneParagraphOutdentCommand(() => 2)(s10, (tr) => (s10 = s10.apply(tr)))).toBe(true)
+    expect(s10.doc.firstChild?.textContent).toBe('  indented')
+
+    // T11: Backspace at offset 0 of doc-start blockquote unwraps to paragraph
+    let s11 = EditorState.create({ doc: parseMarkdownToDoc('> First quote') })
+    s11 = s11.apply(s11.tr.setSelection(TextSelection.create(s11.doc, 2)))
+    expect(handleBlockquoteStartBackspaceCommand(s11, (tr) => (s11 = s11.apply(tr)))).toBe(true)
+    expect(s11.doc.firstChild?.type.name).toBe('paragraph')
+    expect(s11.doc.firstChild?.textContent).toBe('First quote')
+
+    // T12: Alt+Up / Alt+Down moves paragraphs & list items cleanly
+    let s12 = EditorState.create({ doc: parseMarkdownToDoc('Alpha\n\nBeta\n\nGamma') })
+    // Cursor in `Beta`
+    const betaPos = s12.doc.child(0).nodeSize + 2
+    s12 = s12.apply(s12.tr.setSelection(TextSelection.create(s12.doc, betaPos)))
+    expect(moveCurrentBlockCommand(-1)(s12, (tr) => (s12 = s12.apply(tr)))).toBe(true)
+    expect(s12.doc.child(0).textContent).toBe('Beta')
+    expect(s12.doc.child(1).textContent).toBe('Alpha')
+    expect(moveCurrentBlockCommand(1)(s12, (tr) => (s12 = s12.apply(tr)))).toBe(true)
+    expect(s12.doc.child(0).textContent).toBe('Alpha')
+    expect(s12.doc.child(1).textContent).toBe('Beta')
+
+    // T15: Code block language autocomplete ranking
+    expect(suggestCodeMirrorLanguages('py')[0]?.id).toBe('python')
+    expect(suggestCodeMirrorLanguages('ts')[0]?.id).toBe('typescript')
+    expect(suggestCodeMirrorLanguages('merm')[0]?.id).toBe('mermaid')
+
+    // T16: Select line, select word, delete block
+    let s16 = EditorState.create({ doc: parseMarkdownToDoc('First line here\n\nSecond line') })
+    s16 = s16.apply(s16.tr.setSelection(TextSelection.create(s16.doc, 8)))
+    expect(selectCurrentWordCommand(() => 'zh-CN')(s16, (tr) => (s16 = s16.apply(tr)))).toBe(true)
+    expect(s16.doc.textBetween(s16.selection.from, s16.selection.to)).toBe('line')
+    expect(selectCurrentLineCommand(s16, (tr) => (s16 = s16.apply(tr)))).toBe(true)
+    expect(s16.doc.textBetween(s16.selection.from, s16.selection.to)).toBe('First line here')
+    expect(deleteCurrentBlockCommand(s16, (tr) => (s16 = s16.apply(tr)))).toBe(true)
+    expect(s16.doc.childCount).toBe(1)
+    expect(s16.doc.firstChild?.textContent).toBe('Second line')
+  })
+
+  it('Custom Shortcuts & Hover-Cascading Quick Menus reflect default Alt+Enter and live custom rebinds', () => {
+    expect(DEFAULT_KEY_BINDINGS['Table Line Break']).toBe('Alt+Enter')
+    const customBindings = mergeKeyBindings({ Strong: 'Ctrl+Shift+B', 'Table Line Break': 'Ctrl+Shift+Enter' })
+
+    const fakeEvt = {
+      key: 'Enter',
+      code: 'Enter',
+      ctrlKey: true,
+      shiftKey: true,
+      altKey: false,
+      metaKey: false
+    } as KeyboardEvent
+    expect(formatKeyboardEventToShortcut(fakeEvt)).toBe('Ctrl+Shift+Enter')
+    expect(matchesKeyboardEvent(fakeEvt, customBindings['Table Line Break'])).toBe(true)
+
+    const viewState = {
+      showSidebar: true,
+      sourceMode: false,
+      isFocusMode: false,
+      isTypeWriterMode: false,
+      readonlyMode: false,
+      showStatusBar: true,
+      showToolbar: false,
+      alwaysOnTop: false
+    }
+    const paraMenu = buildQuickMenuTemplate('paragraph', 'zh-CN', customBindings, viewState)
+    // Hover-cascading submenus rather than flat dump
+    expect(paraMenu.every((item) => Array.isArray(item.submenu))).toBe(true)
+    const tableGroup = paraMenu.find((item) => item.id === 'group:para:table')
+    const lineBreakItem = tableGroup?.submenu?.find((item) => item.id === 'table:line-break')
+    expect(lineBreakItem?.accelerator).toBe('CommandOrControl+Shift+Enter')
+
+    const fmtMenu = buildQuickMenuTemplate('format', 'zh-CN', customBindings, viewState)
+    const stylesGroup = fmtMenu.find((item) => item.id === 'group:fmt:styles')
+    const strongItem = stylesGroup?.submenu?.find((item) => item.id === 'fmt:strong')
+    expect(strongItem?.accelerator).toBe('CommandOrControl+Shift+B')
   })
 })

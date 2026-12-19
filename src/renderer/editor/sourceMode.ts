@@ -1,6 +1,17 @@
 import { EditorState, Compartment } from '@codemirror/state'
 import { EditorView, lineNumbers, highlightActiveLine, drawSelection, keymap } from '@codemirror/view'
-import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
+import {
+  defaultKeymap,
+  deleteLine,
+  history,
+  historyKeymap,
+  indentLess,
+  indentMore,
+  indentWithTab,
+  moveLineDown,
+  moveLineUp,
+  selectLine
+} from '@codemirror/commands'
 import { defaultHighlightStyle, syntaxHighlighting, bracketMatching } from '@codemirror/language'
 import { markdown } from '@codemirror/lang-markdown'
 import { oneDark } from '@codemirror/theme-one-dark'
@@ -15,6 +26,10 @@ export interface SourceEditorHandle {
   getCursorViewportOffsetY: () => number | null
   setCursor: (cursor: SourceCursorPos, viewportOffsetY?: number) => void
   setDark: (isDark: boolean) => void
+  execAction: (
+    action: 'move-up' | 'move-down' | 'select-line' | 'select-word' | 'delete-block' | 'indent' | 'outdent' | 'link',
+    payload?: string
+  ) => boolean
   focus: () => void
   destroy: () => void
 }
@@ -175,6 +190,44 @@ export function mountSourceModeEditor(
       view.dispatch({
         effects: themeCompartment.reconfigure(nextDark ? oneDark : [])
       })
+    },
+    execAction(action, payload) {
+      if (action === 'move-up') return moveLineUp(view)
+      if (action === 'move-down') return moveLineDown(view)
+      if (action === 'select-line') return selectLine(view)
+      if (action === 'delete-block') return deleteLine(view)
+      if (action === 'indent') return indentMore(view)
+      if (action === 'outdent') return indentLess(view)
+      if (action === 'select-word') {
+        const head = view.state.selection.main.head
+        const range = view.state.wordAt(head)
+        if (!range) return false
+        view.dispatch({ selection: { anchor: range.from, head: range.to } })
+        return true
+      }
+      if (action === 'link') {
+        const sel = view.state.selection.main
+        const clip = (payload || '').trim()
+        const validUrl = /^(?:https?:\/\/|mailto:|ftp:\/\/|file:\/\/|www\.)\S+$/i.test(clip)
+          ? clip.startsWith('www.')
+            ? `https://${clip}`
+            : clip
+          : ''
+        const selected = view.state.sliceDoc(sel.from, sel.to)
+        const insert = `[${selected}](${validUrl})`
+        const caret = selected
+          ? validUrl
+            ? sel.from + insert.length
+            : sel.from + selected.length + 3
+          : sel.from + 1
+        view.dispatch({
+          changes: { from: sel.from, to: sel.to, insert },
+          selection: { anchor: caret }
+        })
+        view.focus()
+        return true
+      }
+      return false
     },
     focus() {
       view.focus()

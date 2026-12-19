@@ -1,10 +1,17 @@
 import React, { useEffect, useState } from 'react'
-import { Folder, Edit3, Image as ImageIcon, FileCode, Share2, Palette, Settings } from 'lucide-react'
+import { Folder, Edit3, Image as ImageIcon, FileCode, Share2, Palette, Settings, Keyboard, RotateCcw } from 'lucide-react'
+import { DEFAULT_KEY_BINDINGS } from '@shared/defaults'
 import { t } from '@shared/i18n'
-import { mergeKeyBindings } from '@shared/shortcuts'
+import {
+  formatKeyboardEventToShortcut,
+  mergeKeyBindings,
+  normalizeShortcutString,
+  SHORTCUT_CATALOG,
+  type ShortcutCategory
+} from '@shared/shortcuts'
 import type { AppSettings, ExportProfile, ThemeDescriptor } from '@shared/types'
 
-type PrefTab = 'general' | 'files' | 'appearance' | 'editor' | 'markdown' | 'image' | 'export'
+type PrefTab = 'general' | 'files' | 'appearance' | 'editor' | 'markdown' | 'image' | 'shortcuts' | 'export'
 
 interface PreferencesViewProps {
   settings: AppSettings
@@ -30,6 +37,8 @@ export const PreferencesView: React.FC<PreferencesViewProps> = ({
   const [testingUploader, setTestingUploader] = useState(false)
   const [winRegMsg, setWinRegMsg] = useState<string | null>(null)
   const [selectedProfileId, setSelectedProfileId] = useState<string>(settings.exportProfiles[0]?.id || 'pdf-default')
+  const [shortcutFilter, setShortcutFilter] = useState('')
+  const [recordingActionId, setRecordingActionId] = useState<string | null>(null)
   const loc = settings.locale
   const isZh = loc === 'zh-CN'
 
@@ -65,10 +74,48 @@ export const PreferencesView: React.FC<PreferencesViewProps> = ({
     { id: 'editor', label: t(loc, 'pref.tab.editor'), icon: <Edit3 size={15} /> },
     { id: 'markdown', label: t(loc, 'pref.tab.markdown'), icon: <FileCode size={15} /> },
     { id: 'image', label: t(loc, 'pref.tab.image'), icon: <ImageIcon size={15} /> },
+    { id: 'shortcuts', label: t(loc, 'pref.tab.shortcuts'), icon: <Keyboard size={15} /> },
     { id: 'export', label: t(loc, 'pref.tab.export'), icon: <Share2 size={15} /> }
   ]
 
   const mergedShortcuts = mergeKeyBindings(settings.keyBinding)
+
+  const updateShortcutBinding = (actionId: string, nextShortcut: string): void => {
+    const nextMap = { ...(settings.keyBinding || {}) }
+    const norm = normalizeShortcutString(nextShortcut)
+    if (norm === normalizeShortcutString(DEFAULT_KEY_BINDINGS[actionId] || '')) {
+      delete nextMap[actionId]
+    } else {
+      nextMap[actionId] = norm
+    }
+    onUpdate({ keyBinding: nextMap })
+    setRecordingActionId(null)
+  }
+
+  const resetShortcutBinding = (actionId: string): void => {
+    const nextMap = { ...(settings.keyBinding || {}) }
+    delete nextMap[actionId]
+    onUpdate({ keyBinding: nextMap })
+    if (recordingActionId === actionId) setRecordingActionId(null)
+  }
+
+  const resetAllShortcuts = (): void => {
+    onUpdate({ keyBinding: {} })
+    setRecordingActionId(null)
+  }
+
+  const findShortcutConflict = (actionId: string, value: string): string | null => {
+    const norm = normalizeShortcutString(value)
+    if (!norm) return null
+    for (const entry of SHORTCUT_CATALOG) {
+      if (entry.id === actionId) continue
+      const otherVal = normalizeShortcutString(mergedShortcuts[entry.id] || '')
+      if (otherVal && otherVal === norm) {
+        return isZh ? entry.labelZh : entry.labelEn
+      }
+    }
+    return null
+  }
 
   return (
     <div className={`preferences-shell${embedded ? ' is-embedded' : ''}`} data-testid="preferences-view">
@@ -921,18 +968,135 @@ export const PreferencesView: React.FC<PreferencesViewProps> = ({
 
             <div className="pref-group">
               <h3>{t(loc, 'pref.general.shortcuts')}</h3>
-              <table className="recent-table">
-                <tbody>
-                  {Object.entries(mergedShortcuts).map(([action, key]) => (
-                    <tr key={action}>
-                      <td>{action}</td>
-                      <td style={{ fontFamily: 'var(--monospace)', textAlign: 'right' }}>{key}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+              <div className="pref-hint" style={{ marginBottom: 10 }}>
+                {t(loc, 'pref.shortcuts.hint')}
+              </div>
+              <button type="button" className="btn" onClick={() => setTab('shortcuts')}>
+                {isZh ? '前往快捷键设置 →' : 'Open Shortcuts Settings →'}
+              </button>
             </div>
           </>
+        )}
+
+        {tab === 'shortcuts' && (
+          <div className="shortcuts-pref-panel" data-testid="pref-shortcuts-panel">
+            <div className="pref-group">
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginBottom: 8 }}>
+                <h3 style={{ margin: 0 }}>{t(loc, 'pref.tab.shortcuts')}</h3>
+                <button
+                  type="button"
+                  className="btn"
+                  data-testid="shortcuts-reset-all-btn"
+                  onClick={resetAllShortcuts}
+                >
+                  <RotateCcw size={13} style={{ marginRight: 5, verticalAlign: '-2px' }} />
+                  {t(loc, 'pref.shortcuts.resetAll')}
+                </button>
+              </div>
+              <div className="pref-hint" style={{ marginBottom: 12 }}>
+                {t(loc, 'pref.shortcuts.hint')}
+              </div>
+              <input
+                type="text"
+                className="shortcuts-search-input"
+                data-testid="shortcuts-search-input"
+                value={shortcutFilter}
+                onChange={(e) => setShortcutFilter(e.target.value)}
+                placeholder={t(loc, 'pref.shortcuts.search')}
+              />
+            </div>
+
+            {(['edit', 'paragraph', 'format', 'table', 'file', 'view'] as ShortcutCategory[]).map((cat) => {
+              const q = shortcutFilter.trim().toLowerCase()
+              const rows = SHORTCUT_CATALOG.filter((item) => {
+                if (item.category !== cat) return false
+                if (!q) return true
+                const curKey = (mergedShortcuts[item.id] || '').toLowerCase()
+                return (
+                  item.labelZh.toLowerCase().includes(q) ||
+                  item.labelEn.toLowerCase().includes(q) ||
+                  item.id.toLowerCase().includes(q) ||
+                  curKey.includes(q)
+                )
+              })
+              if (rows.length === 0) return null
+              return (
+                <div key={cat} className="pref-group shortcuts-category-group">
+                  <h3>{t(loc, `pref.shortcuts.cat.${cat}`)}</h3>
+                  <div className="shortcuts-list">
+                    {rows.map((entry) => {
+                      const currentVal = mergedShortcuts[entry.id] ?? ''
+                      const defaultVal = DEFAULT_KEY_BINDINGS[entry.id] ?? ''
+                      const isCustomized = normalizeShortcutString(currentVal) !== normalizeShortcutString(defaultVal)
+                      const isRecording = recordingActionId === entry.id
+                      const conflictWith = findShortcutConflict(entry.id, currentVal)
+
+                      return (
+                        <div
+                          key={entry.id}
+                          className={`shortcut-item-row${isRecording ? ' is-recording' : ''}${conflictWith ? ' has-conflict' : ''}`}
+                          data-testid={`shortcut-row-${entry.id}`}
+                        >
+                          <div className="shortcut-item-meta">
+                            <span className="shortcut-item-label">{isZh ? entry.labelZh : entry.labelEn}</span>
+                            {conflictWith && (
+                              <span className="shortcut-conflict-badge">
+                                {t(loc, 'pref.shortcuts.conflict').replace('{other}', conflictWith)}
+                              </span>
+                            )}
+                          </div>
+                          <div className="shortcut-item-controls">
+                            <button
+                              type="button"
+                              className={`shortcut-recorder-btn${isRecording ? ' is-recording' : ''}${!currentVal ? ' is-unbound' : ''}`}
+                              data-shortcut-recorder="true"
+                              data-testid={`shortcut-record-${entry.id}`}
+                              onClick={() => setRecordingActionId(isRecording ? null : entry.id)}
+                              onBlur={() => {
+                                if (isRecording) setRecordingActionId(null)
+                              }}
+                              onKeyDown={(e) => {
+                                if (!isRecording) return
+                                e.preventDefault()
+                                e.stopPropagation()
+                                if (e.key === 'Escape') {
+                                  setRecordingActionId(null)
+                                  return
+                                }
+                                if ((e.key === 'Backspace' || e.key === 'Delete') && !e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) {
+                                  updateShortcutBinding(entry.id, '')
+                                  return
+                                }
+                                const recorded = formatKeyboardEventToShortcut(e.nativeEvent)
+                                if (recorded) {
+                                  updateShortcutBinding(entry.id, recorded)
+                                }
+                              }}
+                            >
+                              {isRecording
+                                ? t(loc, 'pref.shortcuts.pressKey')
+                                : currentVal || t(loc, 'pref.shortcuts.unbound')}
+                            </button>
+                            {isCustomized && (
+                              <button
+                                type="button"
+                                className="shortcut-reset-btn"
+                                data-testid={`shortcut-reset-${entry.id}`}
+                                title={`${t(loc, 'reset')} (${defaultVal})`}
+                                onClick={() => resetShortcutBinding(entry.id)}
+                              >
+                                <RotateCcw size={12} />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
         )}
       </div>
     </div>

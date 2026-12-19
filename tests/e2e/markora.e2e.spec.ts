@@ -256,6 +256,7 @@ test.describe('Markora Desktop E2E Verification', () => {
       'pref-nav-editor',
       'pref-nav-markdown',
       'pref-nav-image',
+      'pref-nav-shortcuts',
       'pref-nav-export'
     ])
     // Default active tab is General, containing enableTabs toggle!
@@ -1698,6 +1699,201 @@ test.describe('Markora Desktop E2E Verification', () => {
     await page.keyboard.type('*')
     await expect(page.locator('#write strong')).toHaveText('xyz')
     await expect(page.locator('#write .md-meta')).toHaveCount(2)
+
+    expect(errors).toEqual([])
+    await app.close()
+  })
+
+  test('verifies Round 17 Typora ergonomics (T1-T16), Excel Alt+Enter in tables, code lang autocomplete, and live custom shortcut rebinding', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'notelia-e2e-round17-'))
+    const userDataDir = path.join(tmpRoot, 'userdata')
+    const screenshotsDir = path.resolve(
+      process.env.MARKORA_SCREENSHOT_DIR || path.join(tmpRoot, 'screenshots')
+    )
+    fs.mkdirSync(userDataDir, { recursive: true })
+    fs.mkdirSync(screenshotsDir, { recursive: true })
+    const samplePath = path.join(tmpRoot, 'round17.md')
+    fs.writeFileSync(
+      samplePath,
+      [
+        '> FirstQuote',
+        '',
+        'Alpha',
+        '',
+        'Beta',
+        '',
+        'hello world',
+        '',
+        '**xyz**',
+        '',
+        'a $x^2$ b',
+        '',
+        '| H1 | H2 |',
+        '| --- | --- |',
+        '| R1C1 | R1C2 |',
+        ''
+      ].join('\n'),
+      'utf8'
+    )
+
+    const app = await electron.launch({
+      args: [path.resolve(process.cwd(), 'out/main/index.js'), samplePath],
+      env: {
+        ...process.env,
+        MARKORA_TEST_USER_DATA: userDataDir
+      }
+    })
+
+    const errors: string[] = []
+    const page = await app.firstWindow()
+    page.on('pageerror', (err) => errors.push(err.message))
+    await page.waitForSelector('#write .ProseMirror', { timeout: 15000 })
+
+    // T11: Backspace at offset 0 of doc-start blockquote unwraps to plain paragraph!
+    await expect(page.locator('#write blockquote')).toHaveCount(1)
+    await page.locator('#write blockquote p').click({ position: { x: 2, y: 8 } })
+    await page.keyboard.press('Home')
+    await page.keyboard.press('Backspace')
+    await expect(page.locator('#write blockquote')).toHaveCount(0)
+    await expect(page.locator('#write .ProseMirror > p').first()).toHaveText('FirstQuote')
+
+    // T12: Alt+ArrowUp moves `Beta` above `Alpha`!
+    await page.locator('#write .ProseMirror > p', { hasText: 'Beta' }).click()
+    await page.keyboard.press('Alt+ArrowUp')
+    const pTexts = await page
+      .locator('#write .ProseMirror > p')
+      .evaluateAll((els) => els.slice(0, 3).map((e) => e.textContent?.trim()))
+    expect(pTexts).toEqual(['FirstQuote', 'Beta', 'Alpha'])
+
+    // T1 + T2: Empty-caret Ctrl+B inside `hello` bolds whole word; Ctrl+\ clears all marks across block!
+    const helloPara = page.locator('#write .ProseMirror > p', { hasText: 'world' })
+    await helloPara.click()
+    await page.keyboard.press('Home')
+    await page.keyboard.press('ArrowRight')
+    await page.keyboard.press('ArrowRight')
+    await page.keyboard.press('Control+b')
+    await expect(helloPara.locator('strong')).toHaveText('hello')
+    await page.keyboard.press('Control+\\')
+    await expect(helloPara.locator('strong')).toHaveCount(0)
+
+    // T3: `**xyz**` -> delete right `*` -> `**xyz*` -> delete left `*` -> auto-reparses into `<em>xyz</em>`!
+    const xyzPara = page.locator('#write .ProseMirror > p', { hasText: 'xyz' })
+    await xyzPara.click()
+    await page.keyboard.press('End')
+    await page.keyboard.press('Backspace')
+    await expect(xyzPara.locator('strong')).toHaveCount(0)
+    await expect(xyzPara.locator('em')).toHaveCount(0)
+    await expect(xyzPara).toContainText('**xyz*')
+    await page.keyboard.press('Home')
+    await page.keyboard.press('Delete')
+    await expect(xyzPara.locator('em')).toHaveText('xyz')
+
+    // T5: ArrowRight onto `$x^2$` enters inline TeX editing, Escape exits cleanly!
+    const mathPara = page.locator('#write .ProseMirror > p', { hasText: 'a' }).filter({ has: page.locator('.md-inline-math') })
+    await mathPara.click()
+    await page.keyboard.press('Home')
+    await page.keyboard.press('ArrowRight')
+    await page.keyboard.press('ArrowRight')
+    await page.keyboard.press('ArrowRight')
+    const mathInput = mathPara.locator('.md-inline-math-edit-box input')
+    await expect(mathInput).toBeVisible({ timeout: 3000 })
+    await page.keyboard.press('Escape')
+    await expect(mathInput).toBeHidden()
+
+    // T7 + T8: Table Enter jumps below, Excel Alt+Enter inserts <br>, last-cell Tab adds new row!
+    const table = page.locator('#write table')
+    await expect(table.locator('tr')).toHaveCount(2)
+    await table.locator('tr').nth(0).locator('th').nth(0).click()
+    await page.keyboard.press('Enter') // jumps straight to R1C1!
+    await page.keyboard.press('Alt+Enter') // Excel in-cell line break!
+    await page.keyboard.type('L2')
+    await expect(table.locator('tr').nth(1).locator('td').nth(0).locator('br')).toHaveCount(1)
+    await page.keyboard.press('Tab') // moves to R1C2 (last cell)
+    await page.keyboard.press('Tab') // auto-adds row 3!
+    await expect(table.locator('tr')).toHaveCount(3)
+
+    // T9: Heading toggle (Ctrl+2 twice) & list in-place conversion (Ctrl+Shift+] -> [ -> X)
+    const alphaPara = page.locator('#write .ProseMirror > p', { hasText: 'Alpha' })
+    await alphaPara.click()
+    await page.keyboard.press('Control+2')
+    await expect(page.locator('#write h2', { hasText: 'Alpha' })).toHaveCount(1)
+    await page.keyboard.press('Control+2')
+    await expect(page.locator('#write h2', { hasText: 'Alpha' })).toHaveCount(0)
+    await page.keyboard.press('Control+Shift+]')
+    await expect(page.locator('#write ul li', { hasText: 'Alpha' })).toHaveCount(1)
+    await page.keyboard.press('Control+Shift+[')
+    await expect(page.locator('#write ol li', { hasText: 'Alpha' })).toHaveCount(1)
+    await page.keyboard.press('Control+Shift+X')
+    await expect(page.locator('#write .md-task-list-item', { hasText: 'Alpha' })).toHaveCount(1)
+    await page.keyboard.press('Control+Shift+X')
+    await expect(page.locator('#write .md-task-list-item')).toHaveCount(0)
+
+    // T4 (Pure Typora Ctrl+K with URL clipboard) + T6 (AutoLink + `》 `)
+    await page.evaluate(() => window.markoraApi.system.copyToClipboard({ text: 'https://notelia.app' }))
+    await page.locator('#write .ProseMirror > p', { hasText: 'Beta' }).click()
+    await page.keyboard.press('End')
+    await page.keyboard.press('Enter')
+    await page.keyboard.press('Control+k')
+    await page.keyboard.type('NoteliaSite')
+    await page.keyboard.press('Enter')
+    await expect(page.locator('#write a[href="https://notelia.app"]')).toHaveText('NoteliaSite')
+
+    await page.keyboard.press('Enter')
+    await page.keyboard.type('https://example.org ')
+    await expect(page.locator('#write a[href="https://example.org"]')).toHaveCount(1)
+
+    // T13 + T14 + T15: Code block auto-close brackets, language autocomplete dropdown, and 1-line col-0 Backspace unwrap!
+    await page.keyboard.press('Enter')
+    await page.keyboard.type('```')
+    await page.keyboard.press('Enter')
+    await expect(page.locator('#write .md-fences')).toHaveCount(1)
+    const langInput = page.locator('#write .md-fences-lang-input')
+    await langInput.click()
+    await langInput.fill('py')
+    const suggest = page.locator('[data-testid="code-lang-suggest"]')
+    await expect(suggest).toBeVisible({ timeout: 3000 })
+    await expect(suggest).toContainText('python')
+    await page.screenshot({ path: path.join(screenshotsDir, '42-round17-code-lang-suggest.png') })
+    await page.keyboard.press('Enter')
+    await expect(langInput).toHaveValue('python')
+    // T13: typing `(` auto-closes `()` inside CodeMirror!
+    await page.keyboard.type('foo(')
+    await expect(page.locator('#write .md-fences .cm-content')).toContainText('foo()')
+    // T14: Backspace at col 0 of a 1-line non-empty code block unwraps into normal paragraph preserving `foo()`!
+    await page.keyboard.press('Home')
+    await page.keyboard.press('Backspace')
+    await expect(page.locator('#write .md-fences')).toHaveCount(0)
+    await expect(page.locator('#write .ProseMirror > p', { hasText: 'foo()' })).toHaveCount(1)
+
+    // T16: Ctrl+Shift+Backspace deletes current block!
+    await page.keyboard.press('Control+Shift+Backspace')
+    await expect(page.locator('#write .ProseMirror > p', { hasText: 'foo()' })).toHaveCount(0)
+
+    // Editable Shortcuts Preferences UI + live custom rebind (`Strong` -> `Ctrl+Shift+B`)!
+    await page.locator('[data-testid="titlebar-file-btn"]').click()
+    await page.locator('[data-testid="megamenu-nav-preferences"]').click()
+    await page.locator('[data-testid="pref-nav-shortcuts"]').click()
+    await expect(page.locator('[data-testid="shortcuts-search-input"]')).toBeVisible()
+    await expect(page.locator('[data-testid="shortcut-record-Table Line Break"]')).toContainText('Alt+Enter')
+    await page.screenshot({ path: path.join(screenshotsDir, '43-round17-shortcuts-preferences.png') })
+
+    // Rebind Strong from Ctrl+B -> Ctrl+Shift+B live!
+    const strongBtn = page.locator('[data-testid="shortcut-record-Strong"]')
+    await strongBtn.click()
+    await page.keyboard.press('Control+Shift+B')
+    await expect(strongBtn).toContainText('Ctrl+Shift+B')
+    await page.locator('[data-testid="megamenu-back-btn"]').click()
+    await expect(page.locator('[data-testid="megamenu-overlay"]')).toBeHidden()
+
+    // Old Ctrl+B no longer bolds; new Ctrl+Shift+B immediately bolds `Beta`!
+    const betaPara = page.locator('#write .ProseMirror > p', { hasText: 'Beta' })
+    await betaPara.click()
+    await page.keyboard.press('Home')
+    await page.keyboard.press('ArrowRight')
+    await page.keyboard.press('Control+b')
+    await expect(betaPara.locator('strong')).toHaveCount(0)
+    await page.keyboard.press('Control+Shift+B')
+    await expect(betaPara.locator('strong')).toHaveText('Beta')
 
     expect(errors).toEqual([])
     await app.close()
