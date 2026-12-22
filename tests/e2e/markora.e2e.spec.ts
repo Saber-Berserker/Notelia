@@ -1898,4 +1898,149 @@ test.describe('Markora Desktop E2E Verification', () => {
     expect(errors).toEqual([])
     await app.close()
   })
+
+  test('verifies Round 18: Typora single-line pipe table auto-complete, real-time table-anchored & viewport-clamped toolbar, grid resize popover, and row/col drag reorder', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'notelia-e2e-round18-'))
+    const userDataDir = path.join(tmpRoot, 'userdata')
+    const screenshotsDir = path.resolve(
+      process.env.MARKORA_SCREENSHOT_DIR || path.join(tmpRoot, 'screenshots')
+    )
+    fs.mkdirSync(userDataDir, { recursive: true })
+    fs.mkdirSync(screenshotsDir, { recursive: true })
+
+    const spacerParas = Array.from({ length: 40 }, (_, i) => `填充段落 ${i + 1}：用于验证长文档滚动后表格工具栏仍紧贴当前表格。`).join('\n\n')
+    const tallRows = Array.from({ length: 24 }, (_, i) => `| Row ${i + 1} | Val ${i + 1} |`).join('\n')
+    const samplePath = path.join(tmpRoot, 'round18.md')
+    fs.writeFileSync(
+      samplePath,
+      [
+        '# 表格交互测试',
+        '',
+        '测试开头',
+        '',
+        spacerParas,
+        '',
+        '| 项目 | 状态 | 备注 |',
+        '| --- | --- | --- |',
+        '| 苹果 | 完成 | 底部表格第一行 |',
+        '| 香蕉 | 进行中 | 底部表格第二行 |',
+        '',
+        '## 超高长表',
+        '',
+        '| 行号 | 数值 |',
+        '| --- | --- |',
+        tallRows,
+        ''
+      ].join('\n'),
+      'utf8'
+    )
+
+    const app = await electron.launch({
+      args: [path.resolve(process.cwd(), 'out/main/index.js'), samplePath],
+      env: {
+        ...process.env,
+        MARKORA_TEST_USER_DATA: userDataDir
+      }
+    })
+
+    const errors: string[] = []
+    const page = await app.firstWindow()
+    page.on('pageerror', (err) => errors.push(err.message))
+    await page.waitForSelector('#write .ProseMirror', { timeout: 15000 })
+
+    // 1. Live typing single-line Typora pipe table `| 名称 | 状态 | 备注 |` + Enter creates 2x3 table immediately!
+    const topPara = page.locator('#write .ProseMirror > p', { hasText: '测试开头' })
+    await topPara.click()
+    await page.keyboard.press('End')
+    await page.keyboard.press('Enter')
+    await page.keyboard.type('| 名称 | 状态 | 备注 |')
+    await page.keyboard.press('Enter')
+    const createdTable = page.locator('#write table').first()
+    await expect(createdTable.locator('tr')).toHaveCount(2)
+    await expect(createdTable.locator('tr').first().locator('th')).toHaveCount(3)
+    // Typing immediately enters Row 1 Col 0 (`名称` body cell)!
+    await page.keyboard.type('Notelia')
+    await expect(createdTable.locator('tr').nth(1).locator('td').first()).toHaveText('Notelia')
+
+    // Plain `foo | bar` + Enter does NOT create a table!
+    await page.keyboard.press('Enter') // jumps below last row of 2-row table
+    await page.keyboard.type('foo | bar')
+    await page.keyboard.press('Enter')
+    await expect(page.locator('#write table')).toHaveCount(3) // 1 created + 2 from file
+    await expect(page.locator('#write .ProseMirror > p', { hasText: 'foo | bar' })).toHaveCount(1)
+
+    // 2. Scroll to bottom table (after 40 spacer paragraphs), click a cell -> toolbar appears RIGHT ABOVE that table in viewport!
+    const bottomTable = page.locator('#write table').nth(1)
+    await bottomTable.scrollIntoViewIfNeeded()
+    await bottomTable.locator('tr').nth(1).locator('td').first().click()
+    const toolbar = page.locator('[data-testid="table-floating-toolbar"]')
+    await expect(toolbar).toBeVisible({ timeout: 3000 })
+    const tbRect = await toolbar.boundingBox()
+    const btRect = await bottomTable.boundingBox()
+    expect(tbRect).not.toBeNull()
+    expect(btRect).not.toBeNull()
+    expect(tbRect!.y).toBeGreaterThanOrEqual(0)
+    expect(tbRect!.y).toBeLessThan(btRect!.y + 2)
+    expect(Math.abs(btRect!.y - (tbRect!.y + tbRect!.height))).toBeLessThanOrEqual(24)
+    await page.screenshot({ path: path.join(screenshotsDir, '44-round18-table-toolbar-bottom.png') })
+
+    // 3. Resize popover opens cleanly inside viewport, grid click resizes 3x3 -> 4x4!
+    await page.locator('[data-testid="table-resize-btn"]').click()
+    const popover = page.locator('[data-testid="table-resize-popover"]')
+    await expect(popover).toBeVisible()
+    await page.locator('[data-grid-row="4"][data-grid-col="4"]').hover()
+    await page.screenshot({ path: path.join(screenshotsDir, '45-round18-table-resize-popover.png') })
+    await page.locator('[data-grid-row="4"][data-grid-col="4"]').click()
+    await expect(bottomTable.locator('tr')).toHaveCount(4)
+    await expect(bottomTable.locator('tr').first().locator('th')).toHaveCount(4)
+
+    // 4. Alignment toggle highlights active button + quick +行/+列/-行/-列 buttons
+    const alignCenterBtn = page.locator('[data-testid="table-align-center"]')
+    await alignCenterBtn.click()
+    await expect(alignCenterBtn).toHaveClass(/active/)
+    await alignCenterBtn.click()
+    await expect(alignCenterBtn).not.toHaveClass(/active/)
+    await page.locator('[data-testid="table-add-row-btn"]').click()
+    await expect(bottomTable.locator('tr')).toHaveCount(5)
+    // Click the newly added empty row (row 2) before deleting it so `苹果` and `香蕉` stay intact
+    await bottomTable.locator('tr').nth(2).locator('td').first().click()
+    await page.locator('[data-testid="table-del-row-btn"]').click()
+    await expect(bottomTable.locator('tr')).toHaveCount(4)
+
+    // 5. Hover row 2 cell -> row/col drag handles appear; drag Row 2 above Row 1 to reorder!
+    const row1Cell = bottomTable.locator('tr').nth(1).locator('td').first()
+    const row2Cell = bottomTable.locator('tr').nth(2).locator('td').first()
+    await expect(row1Cell).toHaveText('苹果')
+    await expect(row2Cell).toHaveText('香蕉')
+    await row2Cell.hover()
+    const rowHandle = page.locator('[data-testid="table-row-drag-handle"]')
+    const colHandle = page.locator('[data-testid="table-col-drag-handle"]')
+    await expect(rowHandle).toBeVisible()
+    await expect(colHandle).toBeVisible()
+    const rhBox = (await rowHandle.boundingBox())!
+    const r1Box = (await row1Cell.boundingBox())!
+    await page.mouse.move(rhBox.x + rhBox.width / 2, rhBox.y + rhBox.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(rhBox.x + rhBox.width / 2, r1Box.y + 4, { steps: 6 })
+    await page.mouse.up()
+    await expect(bottomTable.locator('tr').nth(1).locator('td').first()).toHaveText('香蕉')
+    await expect(bottomTable.locator('tr').nth(2).locator('td').first()).toHaveText('苹果')
+
+    // 6. Scroll halfway down the 24-row tall table -> toolbar clamps visibly at top of <content> viewport!
+    const tallTable = page.locator('#write table').nth(2)
+    const midRowCell = tallTable.locator('tr').nth(16).locator('td').first()
+    await midRowCell.scrollIntoViewIfNeeded()
+    await midRowCell.click()
+    await expect(toolbar).toBeVisible()
+    const contentBox = (await page.locator('content').boundingBox())!
+    const tallTbBox = (await toolbar.boundingBox())!
+    const tallTableBox = (await tallTable.boundingBox())!
+    // Table header is scrolled above <content>, toolbar stays clamped cleanly at top of <content>!
+    expect(tallTableBox.y).toBeLessThan(contentBox.y)
+    expect(tallTbBox.y).toBeGreaterThanOrEqual(contentBox.y)
+    expect(tallTbBox.y).toBeLessThanOrEqual(contentBox.y + 20)
+
+    expect(errors).toEqual([])
+    await app.close()
+  })
 })

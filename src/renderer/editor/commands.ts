@@ -53,6 +53,60 @@ export function changeHeadingLevel(delta: -1 | 1): CommandFn {
   }
 }
 
+export interface ActiveTableInfo {
+  tablePos: number
+  tableSize: number
+  rows: number
+  cols: number
+  rowIdx: number
+  colIdx: number
+  align: 'left' | 'center' | 'right' | null
+}
+
+/**
+ * Returns metadata about the table currently holding the editor selection, or `null`.
+ */
+export function getActiveTableInfo(state: EditorState): ActiveTableInfo | null {
+  if (!isInTable(state)) return null
+  const $pos = state.selection.$from
+  let tableDepth = -1
+  let rowDepth = -1
+  let cellDepth = -1
+  for (let d = $pos.depth; d > 0; d--) {
+    const t = $pos.node(d).type
+    if (cellDepth < 0 && (t === markoraSchema.nodes.table_cell || t === markoraSchema.nodes.table_header)) {
+      cellDepth = d
+    }
+    if (rowDepth < 0 && t === markoraSchema.nodes.table_row) {
+      rowDepth = d
+    }
+    if (t === markoraSchema.nodes.table) {
+      tableDepth = d
+      break
+    }
+  }
+  if (tableDepth < 0 || rowDepth < 0 || cellDepth < 0) return null
+  const tableNode = $pos.node(tableDepth)
+  const cellNode = $pos.node(cellDepth)
+  const tablePos = $pos.before(tableDepth)
+  const firstRow = tableNode.firstChild
+  const cols = firstRow ? firstRow.childCount : 0
+  const rawAlign = String(cellNode.attrs.align || '').toLowerCase()
+  const align =
+    rawAlign === 'left' || rawAlign === 'center' || rawAlign === 'right'
+      ? (rawAlign as 'left' | 'center' | 'right')
+      : null
+  return {
+    tablePos,
+    tableSize: tableNode.nodeSize,
+    rows: tableNode.childCount,
+    cols,
+    rowIdx: $pos.index(tableDepth),
+    colIdx: $pos.index(rowDepth),
+    align
+  }
+}
+
 export function insertTable(rows: number, cols: number): CommandFn {
   return (state, dispatch) => {
     const safeRows = Math.max(2, Math.min(30, rows))
@@ -75,9 +129,200 @@ export function insertTable(rows: number, cols: number): CommandFn {
       ...bodyRows
     ])
     if (dispatch) {
-      const tr = state.tr.replaceSelectionWith(table).scrollIntoView()
-      dispatch(tr)
+      const { $from, empty } = state.selection
+      let tr: Transaction
+      let tablePos = $from.pos
+      if (
+        empty &&
+        $from.depth === 1 &&
+        $from.parent.type === markoraSchema.nodes.paragraph &&
+        $from.parent.content.size === 0
+      ) {
+        tablePos = $from.before()
+        tr = state.tr.replaceWith(tablePos, $from.after(), table)
+      } else {
+        tr = state.tr.replaceSelectionWith(table)
+        const probe = Math.max(0, tr.selection.from - 1)
+        let foundPos = -1
+        tr.doc.nodesBetween(Math.max(0, probe - table.nodeSize), Math.min(tr.doc.content.size, probe + 2), (n, pos) => {
+          if (n.type === markoraSchema.nodes.table) {
+            foundPos = pos
+          }
+        })
+        if (foundPos >= 0) tablePos = foundPos
+      }
+      // Place caret inside Row 0 Col 0 so the anchored table toolbar appears immediately
+      const caretPos = Math.min(tablePos + 3, tr.doc.content.size - 1)
+      if (tr.doc.nodeAt(tablePos)?.type === markoraSchema.nodes.table) {
+        tr.setSelection(TextSelection.near(tr.doc.resolve(caretPos)))
+      }
+      dispatch(tr.scrollIntoView())
     }
+    return true
+  }
+}
+
+export function setTableColumnAlignToggle(align: 'left' | 'center' | 'right'): CommandFn {
+  return (state, dispatch) => {
+    const info = getActiveTableInfo(state)
+    if (!info) return false
+    const nextAlign = info.align === align ? null : align
+    return setTableColumnAlign(nextAlign)(state, dispatch)
+  }
+}
+
+function cloneCellAsType(cell: PMNode, targetType: typeof markoraSchema.nodes.table_cell, align: string | null): PMNode {
+  const content = cell.content.size > 0 ? cell.content : [markoraSchema.nodes.paragraph.create()]
+  return targetType.create({ ...cell.attrs, align }, content)
+}
+
+/**
+ * Resizes the active table to `[targetRows, targetCols]`, preserving existing cell contents
+ * and column alignments while keeping row 0 as `table_header` and body rows as `table_cell`.
+ */
+export function resizeTable(targetRows: number, targetCols: number): CommandFn {
+  return (state, dispatch) => {
+    const info = getActiveTableInfo(state)
+    if (!info) return false
+    const tableNode = state.doc.nodeAt(info.tablePos)
+    if (!tableNode || tableNode.type !== markoraSchema.nodes.table) return false
+
+    const nextRows = Math.max(1, Math.min(50, Math.round(targetRows) || 1))
+    const nextCols = Math.max(1, Math.min(20, Math.round(targetCols) || 1))
+    if (nextRows === info.rows && nextCols === info.cols) return true
+    if (!dispatch) return true
+
+    const colAligns: Array<string | null> = []
+    const firstRow = tableNode.firstChild
+    for (let c = 0; c < nextCols; c++) {
+      const existing = firstRow && c < firstRow.childCount ? firstRow.child(c) : null
+      colAligns.push(existing ? (existing.attrs.align as string | null) ?? null : null)
+    }
+
+    const newRows: PMNode[] = []
+    for (let r = 0; r < nextRows; r++) {
+      const cellType = r === 0 ? markoraSchema.nodes.table_header : markoraSchema.nodes.table_cell
+      const existingRow = r < tableNode.childCount ? tableNode.child(r) : null
+      const cells: PMNode[] = []
+      for (let c = 0; c < nextCols; c++) {
+        if (existingRow && c < existingRow.childCount) {
+          cells.push(cloneCellAsType(existingRow.child(c), cellType, colAligns[c]))
+        } else {
+          cells.push(cellType.create({ align: colAligns[c] }, [markoraSchema.nodes.paragraph.create()]))
+        }
+      }
+      newRows.push(markoraSchema.nodes.table_row.create(null, cells))
+    }
+
+    const nextTable = markoraSchema.nodes.table.create(tableNode.attrs, newRows)
+    const tr = state.tr.replaceWith(info.tablePos, info.tablePos + tableNode.nodeSize, nextTable)
+
+    const safeRow = Math.min(info.rowIdx, nextRows - 1)
+    const safeCol = Math.min(info.colIdx, nextCols - 1)
+    let pos = info.tablePos + 1
+    for (let r = 0; r < safeRow; r++) pos += newRows[r].nodeSize
+    pos += 1 // enter row
+    for (let c = 0; c < safeCol; c++) pos += newRows[safeRow].child(c).nodeSize
+    pos += 2 // enter cell + paragraph
+    tr.setSelection(TextSelection.near(tr.doc.resolve(Math.min(pos, tr.doc.content.size - 1))))
+    dispatch(tr.scrollIntoView())
+    return true
+  }
+}
+
+/**
+ * Moves a row inside any table at `tablePos` from `fromRowIdx` to `toRowIdx`.
+ * Ensures row 0 always uses `table_header` and rows >= 1 use `table_cell`.
+ */
+export function reorderTableRow(tablePos: number, fromRowIdx: number, toRowIdx: number): CommandFn {
+  return (state, dispatch) => {
+    const tableNode = state.doc.nodeAt(tablePos)
+    if (!tableNode || tableNode.type !== markoraSchema.nodes.table) return false
+    const rowCount = tableNode.childCount
+    if (
+      fromRowIdx < 0 ||
+      fromRowIdx >= rowCount ||
+      toRowIdx < 0 ||
+      toRowIdx >= rowCount ||
+      fromRowIdx === toRowIdx
+    ) {
+      return false
+    }
+    if (!dispatch) return true
+
+    const headerRow = tableNode.firstChild
+    const colAligns: Array<string | null> = []
+    if (headerRow) {
+      for (let c = 0; c < headerRow.childCount; c++) {
+        colAligns.push((headerRow.child(c).attrs.align as string | null) ?? null)
+      }
+    }
+
+    const rows: PMNode[] = []
+    for (let r = 0; r < rowCount; r++) rows.push(tableNode.child(r))
+    const [moved] = rows.splice(fromRowIdx, 1)
+    rows.splice(toRowIdx, 0, moved)
+
+    const normalizedRows = rows.map((row, rIdx) => {
+      const targetCellType = rIdx === 0 ? markoraSchema.nodes.table_header : markoraSchema.nodes.table_cell
+      const cells: PMNode[] = []
+      row.forEach((cell, _off, cIdx) => {
+        cells.push(cloneCellAsType(cell, targetCellType, colAligns[cIdx] ?? null))
+      })
+      return markoraSchema.nodes.table_row.create(row.attrs, cells)
+    })
+
+    const nextTable = markoraSchema.nodes.table.create(tableNode.attrs, normalizedRows)
+    const tr = state.tr.replaceWith(tablePos, tablePos + tableNode.nodeSize, nextTable)
+
+    let targetRowStart = tablePos + 1
+    for (let r = 0; r < toRowIdx; r++) targetRowStart += normalizedRows[r].nodeSize
+    tr.setSelection(TextSelection.near(tr.doc.resolve(Math.min(targetRowStart + 3, tr.doc.content.size - 1))))
+    dispatch(tr.scrollIntoView())
+    return true
+  }
+}
+
+/**
+ * Moves a column inside any table at `tablePos` from `fromColIdx` to `toColIdx`.
+ */
+export function reorderTableCol(tablePos: number, fromColIdx: number, toColIdx: number): CommandFn {
+  return (state, dispatch) => {
+    const tableNode = state.doc.nodeAt(tablePos)
+    if (!tableNode || tableNode.type !== markoraSchema.nodes.table) return false
+    const firstRow = tableNode.firstChild
+    if (!firstRow) return false
+    const colCount = firstRow.childCount
+    if (
+      fromColIdx < 0 ||
+      fromColIdx >= colCount ||
+      toColIdx < 0 ||
+      toColIdx >= colCount ||
+      fromColIdx === toColIdx
+    ) {
+      return false
+    }
+    if (!dispatch) return true
+
+    const newRows: PMNode[] = []
+    for (let r = 0; r < tableNode.childCount; r++) {
+      const row = tableNode.child(r)
+      const cells: PMNode[] = []
+      for (let c = 0; c < row.childCount; c++) cells.push(row.child(c))
+      if (fromColIdx < cells.length) {
+        const [movedCell] = cells.splice(fromColIdx, 1)
+        cells.splice(Math.min(toColIdx, cells.length), 0, movedCell)
+      }
+      newRows.push(markoraSchema.nodes.table_row.create(row.attrs, cells))
+    }
+
+    const nextTable = markoraSchema.nodes.table.create(tableNode.attrs, newRows)
+    const tr = state.tr.replaceWith(tablePos, tablePos + tableNode.nodeSize, nextTable)
+
+    let targetPos = tablePos + 2 // enter table + row 0
+    for (let c = 0; c < toColIdx; c++) targetPos += newRows[0].child(c).nodeSize
+    tr.setSelection(TextSelection.near(tr.doc.resolve(Math.min(targetPos + 2, tr.doc.content.size - 1))))
+    dispatch(tr.scrollIntoView())
     return true
   }
 }
@@ -1090,7 +1335,11 @@ export const tableCommands = {
   deleteTable,
   moveTableRow,
   moveTableCol,
+  reorderTableRow,
+  reorderTableCol,
+  resizeTable,
   setTableColumnAlign,
+  setTableColumnAlignToggle,
   lineBreak: handleTableCellLineBreakCommand
 }
 

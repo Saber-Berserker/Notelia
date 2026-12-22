@@ -24,7 +24,8 @@ import {
 import {
   buildMarkoraInputRules,
   createAlertBlockBackspaceCommand,
-  createMarkdownBlockEnterCommand
+  createMarkdownBlockEnterCommand,
+  parsePipeTableHeaderLine
 } from '@renderer/editor/plugins/inputRules'
 import {
   handleContinuationParagraphOutdentCommand,
@@ -47,6 +48,7 @@ import {
   clearAllInlineFormat,
   deleteCurrentBlockCommand,
   findWordRangeAtPos,
+  getActiveTableInfo,
   handleBlockquoteStartBackspaceCommand,
   handleStandaloneParagraphOutdentCommand,
   handleTableCellLineBreakCommand,
@@ -56,9 +58,13 @@ import {
   insertTable,
   insertTaskList,
   moveCurrentBlockCommand,
+  reorderTableCol,
+  reorderTableRow,
+  resizeTable,
   selectCurrentLineCommand,
   selectCurrentWordCommand,
   setHeading,
+  setTableColumnAlignToggle,
   smartToggleInlineMark,
   toggleBulletList,
   toggleOrderedList
@@ -1689,5 +1695,122 @@ describe('Round 17 Typora Parity (T1-T16, Custom Shortcuts, Cascading Menus)', (
     const stylesGroup = fmtMenu.find((item) => item.id === 'group:fmt:styles')
     const strongItem = stylesGroup?.submenu?.find((item) => item.id === 'fmt:strong')
     expect(strongItem?.accelerator).toBe('CommandOrControl+Shift+B')
+  })
+})
+
+describe('Round 18 Typora Table Auto-Complete, Resize, Alignment Toggle & Drag Reorder', () => {
+  it('parsePipeTableHeaderLine strictly matches Typora single-line |...| syntax and masks escapes/code/math', () => {
+    expect(parsePipeTableHeaderLine('| A | B |')).toEqual(['A', 'B'])
+    expect(parsePipeTableHeaderLine('| 名称 | 状态 | 备注 |')).toEqual(['名称', '状态', '备注'])
+    expect(parsePipeTableHeaderLine('| | |')).toEqual(['', ''])
+    expect(parsePipeTableHeaderLine('| a\\|b | `x|y` | $u|v$ |', true)).toEqual(['a|b', '`x|y`', '$u|v$'])
+    // Reject non-Typora forms: missing outer pipes, single column, escaped trailing pipe, pure GFM separator
+    expect(parsePipeTableHeaderLine('A | B')).toBeNull()
+    expect(parsePipeTableHeaderLine('| A | B')).toBeNull()
+    expect(parsePipeTableHeaderLine('| OnlyOne |')).toBeNull()
+    expect(parsePipeTableHeaderLine('| A | B \\|')).toBeNull()
+    expect(parsePipeTableHeaderLine('| --- | :---: | ---: |')).toBeNull()
+    expect(parsePipeTableHeaderLine('普通文本')).toBeNull()
+  })
+
+  it('creates table on Enter for | **名称** | 状态 | (focusing row 1 col 0) and | | | (focusing row 0 col 0)', () => {
+    const enterCmd = createMarkdownBlockEnterCommand(() => DEFAULT_SETTINGS)
+
+    // 1. Live InputRule-parsed inline marks inside `| **名称** | `代码` |` preserved!
+    let s1 = EditorState.create({ doc: parseMarkdownToDoc('| **名称** | `代码` |') })
+    const end1 = s1.doc.firstChild!.content.size + 1
+    s1 = s1.apply(s1.tr.setSelection(TextSelection.create(s1.doc, end1)))
+    expect(enterCmd(s1, (tr) => (s1 = s1.apply(tr)))).toBe(true)
+    expect(s1.doc.firstChild?.type.name).toBe('table')
+    const info1 = getActiveTableInfo(s1)
+    expect(info1?.rows).toBe(2)
+    expect(info1?.cols).toBe(2)
+    // Smart caret lands in row 1 col 0 when headers are non-empty
+    expect(info1?.rowIdx).toBe(1)
+    expect(info1?.colIdx).toBe(0)
+    // Inline Markdown marks inside header cells are preserved!
+    expect(serializeDocToMarkdown(s1.doc)).toContain('**名称**')
+    expect(serializeDocToMarkdown(s1.doc)).toContain('`代码`')
+
+    // 2. Also handles raw unparsed `| **粗体** | `a|b` |` text inserted directly without InputRules!
+    let sRaw = EditorState.create({ doc: parseMarkdownToDoc('') })
+    sRaw = sRaw.apply(sRaw.tr.insertText('| **粗体** | `a|b` |'))
+    expect(enterCmd(sRaw, (tr) => (sRaw = sRaw.apply(tr)))).toBe(true)
+    expect(sRaw.doc.firstChild?.type.name).toBe('table')
+    expect(getActiveTableInfo(sRaw)?.cols).toBe(2)
+    expect(sRaw.doc.firstChild?.child(0).child(1).textContent).toBe('a|b')
+    expect(serializeDocToMarkdown(sRaw.doc)).toContain('**粗体**')
+    expect(serializeDocToMarkdown(sRaw.doc)).toContain('`a\\|b`')
+
+    // All-empty headers `| | |` -> caret lands in row 0 col 0
+    let s2 = EditorState.create({ doc: parseMarkdownToDoc('| | |') })
+    const end2 = s2.doc.firstChild!.content.size + 1
+    s2 = s2.apply(s2.tr.setSelection(TextSelection.create(s2.doc, end2)))
+    expect(enterCmd(s2, (tr) => (s2 = s2.apply(tr)))).toBe(true)
+    const info2 = getActiveTableInfo(s2)
+    expect(info2?.rowIdx).toBe(0)
+    expect(info2?.colIdx).toBe(0)
+
+    // Plain `foo | bar` does NOT trigger table creation
+    let s3 = EditorState.create({ doc: parseMarkdownToDoc('foo | bar') })
+    const end3 = s3.doc.firstChild!.content.size + 1
+    s3 = s3.apply(s3.tr.setSelection(TextSelection.create(s3.doc, end3)))
+    expect(enterCmd(s3, (tr) => (s3 = s3.apply(tr)))).toBe(false)
+    expect(s3.doc.firstChild?.type.name).toBe('paragraph')
+  })
+
+  it('supports resizeTable, setTableColumnAlignToggle, reorderTableRow (incl. header swap), and reorderTableCol', () => {
+    let state = EditorState.create({ doc: parseMarkdownToDoc('') })
+    expect(insertTable(2, 2)(state, (tr) => (state = state.apply(tr)))).toBe(true)
+    let info = getActiveTableInfo(state)!
+    expect(info.rows).toBe(2)
+    expect(info.cols).toBe(2)
+    expect(info.rowIdx).toBe(0)
+    expect(info.colIdx).toBe(0)
+
+    // Align toggle on -> center, then off -> null, then right
+    expect(setTableColumnAlignToggle('center')(state, (tr) => (state = state.apply(tr)))).toBe(true)
+    expect(getActiveTableInfo(state)?.align).toBe('center')
+    expect(setTableColumnAlignToggle('center')(state, (tr) => (state = state.apply(tr)))).toBe(true)
+    expect(getActiveTableInfo(state)?.align).toBeNull()
+    expect(setTableColumnAlignToggle('right')(state, (tr) => (state = state.apply(tr)))).toBe(true)
+    expect(getActiveTableInfo(state)?.align).toBe('right')
+
+    // Put text into Row 1 Col 0 (`R1C1`) and expand table to 4x4
+    state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, state.doc.firstChild!.child(0).nodeSize + 4)))
+    state = state.apply(state.tr.insertText('R1C1'))
+    expect(resizeTable(4, 4)(state, (tr) => (state = state.apply(tr)))).toBe(true)
+    info = getActiveTableInfo(state)!
+    expect(info.rows).toBe(4)
+    expect(info.cols).toBe(4)
+    // Col 0 alignment preserved across resize!
+    expect(state.doc.firstChild?.child(0).child(0).attrs.align).toBe('right')
+    expect(state.doc.firstChild?.child(1).child(0).textContent).toBe('R1C1')
+
+    // Shrink back to 2x2 preserving top-left content
+    expect(resizeTable(2, 2)(state, (tr) => (state = state.apply(tr)))).toBe(true)
+    info = getActiveTableInfo(state)!
+    expect(info.rows).toBe(2)
+    expect(info.cols).toBe(2)
+    expect(state.doc.firstChild?.child(0).child(0).textContent).toBe('Column 1')
+    expect(state.doc.firstChild?.child(1).child(0).textContent).toBe('R1C1')
+
+    // Reorder Row 1 -> Row 0 (header swap keeps row 0 as table_header and row 1 as table_cell!)
+    expect(reorderTableRow(info.tablePos, 1, 0)(state, (tr) => (state = state.apply(tr)))).toBe(true)
+    const afterRowSwap = state.doc.firstChild!
+    expect(afterRowSwap.child(0).child(0).type.name).toBe('table_header')
+    expect(afterRowSwap.child(0).child(0).textContent).toBe('R1C1')
+    expect(afterRowSwap.child(1).child(0).type.name).toBe('table_cell')
+    expect(afterRowSwap.child(1).child(0).textContent).toBe('Column 1')
+
+    // Reorder Col 0 -> Col 1 (carries text + align!)
+    info = getActiveTableInfo(state)!
+    expect(reorderTableCol(info.tablePos, 0, 1)(state, (tr) => (state = state.apply(tr)))).toBe(true)
+    const afterColSwap = state.doc.firstChild!
+    expect(afterColSwap.child(0).child(0).textContent).toBe('')
+    expect(afterColSwap.child(0).child(1).textContent).toBe('R1C1')
+    expect(afterColSwap.child(0).child(1).attrs.align).toBe('right')
+    expect(afterColSwap.child(1).child(0).textContent).toBe('Column 2')
+    expect(afterColSwap.child(1).child(1).textContent).toBe('Column 1')
   })
 })

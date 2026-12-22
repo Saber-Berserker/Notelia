@@ -8,8 +8,9 @@ import { keymap } from 'prosemirror-keymap'
 import { dropCursor } from 'prosemirror-dropcursor'
 import { gapCursor } from 'prosemirror-gapcursor'
 import { columnResizing, goToNextCell, isInTable, tableEditing } from 'prosemirror-tables'
-import { matchesKeyboardEvent, mergeKeyBindings, SHORTCUT_CATALOG } from '@shared/shortcuts'
-import type { AppSettings, OutlineItem, WordCountStats } from '@shared/types'
+import { matchesKeyboardEvent, mergeKeyBindings, SHORTCUT_CATALOG, toElectronAccelerator } from '@shared/shortcuts'
+import { t } from '@shared/i18n'
+import type { AppSettings, ContextMenuAnchor, ContextMenuItem, OutlineItem, WordCountStats } from '@shared/types'
 import { markoraSchema, type AlertKind, type DiagramKind } from './schema'
 import { extractYamlMetadata, parseMarkdownToDoc, parseMarkdownToDocWithLineMap } from './markdown/parser'
 import { serializeDocToMarkdown } from './markdown/serializer'
@@ -86,6 +87,7 @@ import {
   changeHeadingLevel,
   clearAllInlineFormat,
   deleteCurrentBlockCommand,
+  getActiveTableInfo,
   handleBlockquoteStartBackspaceCommand,
   handleStandaloneParagraphOutdentCommand,
   handleTableCellLineBreakCommand,
@@ -118,8 +120,10 @@ import {
   toggleBlockquote,
   toggleBulletList,
   toggleLink,
-  toggleOrderedList
+  toggleOrderedList,
+  type ActiveTableInfo
 } from './commands'
+import { TableFloatingOverlay } from './TableFloatingOverlay'
 import { computeWordCount, extractAllImageSources, extractOutline } from './utils'
 import type { SourceEditorHandle } from './sourceMode'
 
@@ -190,7 +194,8 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
   const isDarkRef = useRef<boolean>(isDark)
   const docPathRef = useRef<string | null>(documentPath)
   const readonlyRef = useRef<boolean>(readonly)
-  const [inTable, setInTable] = useState(false)
+  const [activeTableInfo, setActiveTableInfo] = useState<ActiveTableInfo | null>(null)
+  const [tableTick, setTableTick] = useState(0)
 
   settingsRef.current = settings
   isDarkRef.current = isDark
@@ -413,7 +418,11 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
       dispatchTransaction(tr) {
         const nextState = view.state.apply(tr)
         view.updateState(nextState)
-        setInTable(isInTable(nextState))
+        const nextTableInfo = getActiveTableInfo(nextState)
+        setActiveTableInfo(nextTableInfo)
+        if (nextTableInfo && (tr.docChanged || tr.selectionSet)) {
+          setTableTick((v) => v + 1)
+        }
 
         const stats = computeWordCount(nextState.doc, nextState.selection, settingsRef.current.wordsPerMinute)
         if (tr.docChanged && !tr.getMeta(EPHEMERAL_NO_DIRTY_META)) {
@@ -493,6 +502,30 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
             }
           }
           return false
+        },
+        contextmenu(v, evt) {
+          if (readonlyRef.current) return false
+          const target = evt.target as HTMLElement | null
+          const cell = target?.closest('td, th') as HTMLElement | null
+          if (!cell || !cell.closest('#write table')) return false
+          evt.preventDefault()
+          evt.stopPropagation()
+          // Move selection into the right-clicked cell if cursor isn't already inside it
+          try {
+            const hit = v.posAtCoords({ left: evt.clientX, top: evt.clientY })
+            if (hit) {
+              const $cur = v.state.selection.$from
+              const $hit = v.state.doc.resolve(hit.pos)
+              if ($cur.pos < $hit.start() || $cur.pos > $hit.end()) {
+                v.dispatch(v.state.tr.setSelection(TextSelection.near($hit)))
+              }
+            }
+          } catch {
+            // ignore coordinate mapping errors
+          }
+          v.focus()
+          void openTableContextMenuRef.current({ x: Math.round(evt.clientX), y: Math.round(evt.clientY) })
+          return true
         },
         copy(v, evt) {
           if (!evt.clipboardData) return false
@@ -1065,6 +1098,17 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
         return run(tableCommands.setTableColumnAlign('center'))
       case 'table:align-right':
         return run(tableCommands.setTableColumnAlign('right'))
+      case 'table:copy-markdown': {
+        const info = getActiveTableInfo(view.state)
+        if (!info) return false
+        const tableNode = view.state.doc.nodeAt(info.tablePos)
+        if (!tableNode) return false
+        const tempDoc = markoraSchema.nodes.doc.create(null, [tableNode])
+        const md = serializeDocToMarkdown(tempDoc, getSerializeOptions()).trim()
+        void window.markoraApi.system.copyToClipboard({ text: md })
+        onToast(settingsRef.current.locale === 'zh-CN' ? '已复制 Markdown 表格' : 'Copied Markdown Table')
+        return true
+      }
       case 'table:delete':
         return run(tableCommands.deleteTable)
       default:
@@ -1074,6 +1118,78 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
 
   const executeEditorCommandRef = useRef<(command: string, payload?: unknown) => boolean>(() => false)
   executeEditorCommandRef.current = executeEditorCommand
+
+  const openTableContextMenu = async (anchor: ContextMenuAnchor): Promise<void> => {
+    const view = pmViewRef.current
+    if (!view || readonlyRef.current) return
+    const info = getActiveTableInfo(view.state)
+    const loc = settingsRef.current.locale
+    const bindings = mergeKeyBindings(settingsRef.current.keyBinding)
+    const acc = (id: string): string | undefined => toElectronAccelerator(bindings[id] || '')
+    const items: ContextMenuItem[] = [
+      { id: 'table:line-break', label: t(loc, 'para.tableLineBreak'), accelerator: acc('Table Line Break') },
+      { id: 'sep-tc-0', type: 'separator' },
+      {
+        id: 'group:tc:rows',
+        label: t(loc, 'table.rowOps'),
+        submenu: [
+          { id: 'table:add-row-before', label: t(loc, 'table.addRowAbove') },
+          { id: 'table:add-row-after', label: t(loc, 'table.addRowBelow'), accelerator: acc('Table Add Row Below') },
+          { id: 'sep-tc-r1', type: 'separator' },
+          { id: 'table:move-row-up', label: t(loc, 'table.moveRowUp'), accelerator: acc('Move Block Up') },
+          { id: 'table:move-row-down', label: t(loc, 'table.moveRowDown'), accelerator: acc('Move Block Down') },
+          { id: 'sep-tc-r2', type: 'separator' },
+          { id: 'table:delete-row', label: t(loc, 'table.deleteRow'), enabled: !info || info.rows > 1 }
+        ]
+      },
+      {
+        id: 'group:tc:cols',
+        label: t(loc, 'table.colOps'),
+        submenu: [
+          { id: 'table:add-col-before', label: t(loc, 'table.addColBefore') },
+          { id: 'table:add-col-after', label: t(loc, 'table.addColAfter') },
+          { id: 'sep-tc-c1', type: 'separator' },
+          { id: 'table:move-col-left', label: t(loc, 'table.moveColLeft'), accelerator: 'Alt+Left' },
+          { id: 'table:move-col-right', label: t(loc, 'table.moveColRight'), accelerator: 'Alt+Right' },
+          { id: 'sep-tc-c2', type: 'separator' },
+          { id: 'table:delete-col', label: t(loc, 'table.deleteCol'), enabled: !info || info.cols > 1 }
+        ]
+      },
+      {
+        id: 'group:tc:align',
+        label: t(loc, 'table.alignOps'),
+        submenu: [
+          {
+            id: 'table:align-left',
+            label: t(loc, 'table.alignLeft'),
+            type: 'checkbox',
+            checked: info?.align === 'left'
+          },
+          {
+            id: 'table:align-center',
+            label: t(loc, 'table.alignCenter'),
+            type: 'checkbox',
+            checked: info?.align === 'center'
+          },
+          {
+            id: 'table:align-right',
+            label: t(loc, 'table.alignRight'),
+            type: 'checkbox',
+            checked: info?.align === 'right'
+          }
+        ]
+      },
+      { id: 'sep-tc-1', type: 'separator' },
+      { id: 'table:copy-markdown', label: t(loc, 'table.copyMarkdown') },
+      { id: 'table:delete', label: t(loc, 'table.deleteTable') }
+    ]
+    const picked = await window.markoraApi.system.showContextMenu(items, anchor)
+    if (picked) {
+      executeEditorCommandRef.current(picked)
+    }
+  }
+  const openTableContextMenuRef = useRef<(anchor: ContextMenuAnchor) => Promise<void>>(openTableContextMenu)
+  openTableContextMenuRef.current = openTableContextMenu
 
   // Dynamic live editor shortcut dispatcher (honors user customizations from Preferences immediately!)
   useEffect(() => {
@@ -1319,26 +1435,25 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
     >
       <div id="typora-source" ref={sourceMountRef} style={{ display: sourceMode ? 'block' : 'none' }} />
       <div id="write" className="write" data-testid="markora-write" style={{ display: sourceMode ? 'none' : 'block' }}>
-        {inTable && !readonly && (
-          <div className="table-floating-toolbar" contentEditable={false} data-testid="table-floating-toolbar">
-            <button type="button" title="Align Left" onClick={() => pmViewRef.current && tableCommands.setTableColumnAlign('left')(pmViewRef.current.state, pmViewRef.current.dispatch)}>⇇</button>
-            <button type="button" title="Align Center" onClick={() => pmViewRef.current && tableCommands.setTableColumnAlign('center')(pmViewRef.current.state, pmViewRef.current.dispatch)}>≡</button>
-            <button type="button" title="Align Right" onClick={() => pmViewRef.current && tableCommands.setTableColumnAlign('right')(pmViewRef.current.state, pmViewRef.current.dispatch)}>⇉</button>
-            <span>|</span>
-            <button type="button" title="Add Row Below" onClick={() => pmViewRef.current && tableCommands.addRowAfter(pmViewRef.current.state, pmViewRef.current.dispatch)}>+Row</button>
-            <button type="button" title="Add Column After" onClick={() => pmViewRef.current && tableCommands.addColumnAfter(pmViewRef.current.state, pmViewRef.current.dispatch)}>+Col</button>
-            <button type="button" title="Move Row Up" onClick={() => pmViewRef.current && tableCommands.moveTableRow(-1)(pmViewRef.current.state, pmViewRef.current.dispatch)}>↑R</button>
-            <button type="button" title="Move Row Down" onClick={() => pmViewRef.current && tableCommands.moveTableRow(1)(pmViewRef.current.state, pmViewRef.current.dispatch)}>↓R</button>
-            <button type="button" title="Move Column Left" onClick={() => pmViewRef.current && tableCommands.moveTableCol(-1)(pmViewRef.current.state, pmViewRef.current.dispatch)}>←C</button>
-            <button type="button" title="Move Column Right" onClick={() => pmViewRef.current && tableCommands.moveTableCol(1)(pmViewRef.current.state, pmViewRef.current.dispatch)}>→C</button>
-            <span>|</span>
-            <button type="button" title="Delete Row" onClick={() => pmViewRef.current && tableCommands.deleteRow(pmViewRef.current.state, pmViewRef.current.dispatch)}>-Row</button>
-            <button type="button" title="Delete Column" onClick={() => pmViewRef.current && tableCommands.deleteColumn(pmViewRef.current.state, pmViewRef.current.dispatch)}>-Col</button>
-            <button type="button" title="Delete Table" onClick={() => pmViewRef.current && tableCommands.deleteTable(pmViewRef.current.state, pmViewRef.current.dispatch)}>✕</button>
-          </div>
-        )}
         <div ref={pmMountRef} />
       </div>
+      <TableFloatingOverlay
+        viewRef={pmViewRef}
+        contentScrollRef={contentScrollRef}
+        readonly={readonly}
+        sourceMode={sourceMode}
+        locale={settings.locale}
+        activeTableInfo={activeTableInfo}
+        selectionVersion={tableTick}
+        onActionDone={() => {
+          const v = pmViewRef.current
+          if (v) {
+            setActiveTableInfo(getActiveTableInfo(v.state))
+            setTableTick((n) => n + 1)
+          }
+        }}
+        onOpenMoreMenu={(anchor) => void openTableContextMenuRef.current(anchor)}
+      />
     </content>
   )
 })

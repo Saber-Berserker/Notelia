@@ -274,6 +274,12 @@ const zhCN: Record<string, string> = {
   'table.deleteCol': '删除列',
   'table.deleteTable': '删除表格',
   'table.prettify': '格式化表格源码',
+  'table.resize': '调整表格大小',
+  'table.copyMarkdown': '复制为 Markdown 表格',
+  'table.moreActions': '更多操作',
+  'table.rowOps': '行操作',
+  'table.colOps': '列操作',
+  'table.alignOps': '对齐方式',
 
   // Preferences tabs
   'pref.title': '偏好设置',
@@ -638,6 +644,12 @@ const enUS: Record<string, string> = {
   'table.deleteCol': 'Delete Column',
   'table.deleteTable': 'Delete Table',
   'table.prettify': 'Prettify Source Code',
+  'table.resize': 'Resize Table',
+  'table.copyMarkdown': 'Copy as Markdown Table',
+  'table.moreActions': 'More Actions',
+  'table.rowOps': 'Rows',
+  'table.colOps': 'Columns',
+  'table.alignOps': 'Alignment',
 
   'pref.title': 'Preferences',
   'pref.tab.files': 'Files',

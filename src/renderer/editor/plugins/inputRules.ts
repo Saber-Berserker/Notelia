@@ -6,8 +6,10 @@ import {
 } from 'prosemirror-inputrules'
 import type { MarkType, Node as PMNode } from 'prosemirror-model'
 import { TextSelection, type Command, type EditorState, type Plugin, type Transaction } from 'prosemirror-state'
+import { isInTable } from 'prosemirror-tables'
 import type { AppSettings } from '@shared/types'
 import { markoraSchema, type AlertKind, type DiagramKind } from '../schema'
+import { parseMarkdownToDoc } from '../markdown/parser'
 import { EMOJI_MAP } from '../emojiMap'
 import { INLINE_MARK_EXIT_META } from './cursorRevealPlugin'
 
@@ -47,6 +49,166 @@ function replaceWholeParagraphWith(
   const nodes = Array.isArray(replacement) ? replacement : [replacement]
   const tr = state.tr.replaceWith(paraFrom, paraTo, nodes)
   return tr
+}
+
+/**
+ * Strictly Typora-style single-line pipe table header parser:
+ * - Must start AND end with `|` (trailing `|` must not be escaped as `\|`).
+ * - Masks escaped `\\`, `\|`, inline code `` `...` ``, and optional inline math `$...$` before splitting.
+ * - Requires at least 2 columns; empty cells (e.g. `| | |`) are allowed.
+ * - Rejects pure GFM delimiter/separator rows (e.g. `| --- | :---: |`).
+ */
+export function parsePipeTableHeaderLine(rawLine: string, enableInlineMath = true): string[] | null {
+  const m = rawLine.match(/^\s*\|([\s\S]*)\|\s*$/)
+  if (!m) return null
+  const inner = m[1]
+  // Reject escaped trailing pipe `\|`
+  let trailingBackslashes = 0
+  for (let i = inner.length - 1; i >= 0 && inner[i] === '\\'; i--) {
+    trailingBackslashes += 1
+  }
+  if (trailingBackslashes % 2 === 1) return null
+
+  const codeSpans: string[] = []
+  const mathSpans: string[] = []
+  let masked = inner.replace(/(`+)([\s\S]*?)\1/g, (full) => {
+    const idx = codeSpans.length
+    codeSpans.push(full)
+    return `\uE07A${idx}\uE07B`
+  })
+  if (enableInlineMath) {
+    masked = masked.replace(/\\\$/g, '\uE07D').replace(/(\$+)([^\n$]*?)\1/g, (full) => {
+      const idx = mathSpans.length
+      mathSpans.push(full.replace(/\uE07D/g, '\\$'))
+      return `\uE071${idx}\uE072`
+    })
+  }
+  masked = masked.replace(/\\\\/g, '\uE07E').replace(/\\\|/g, '\uE07F')
+
+  const rawCells = masked.split('|')
+  if (rawCells.length < 2) return null
+
+  const cells = rawCells.map((cell) =>
+    cell
+      .replace(/\uE07F/g, '|')
+      .replace(/\uE07E/g, '\\\\')
+      .replace(/\uE071(\d+)\uE072/g, (_f, idx) => mathSpans[Number(idx)] ?? '')
+      .replace(/\uE07D/g, '\\$')
+      .replace(/\uE07A(\d+)\uE07B/g, (_f, idx) => codeSpans[Number(idx)] ?? '')
+      .trim()
+  )
+
+  const nonEmptyCells = cells.filter((c) => c.length > 0)
+  if (nonEmptyCells.length > 0 && nonEmptyCells.every((c) => /^:?-{2,}:?$/.test(c))) {
+    return null
+  }
+  return cells
+}
+
+/**
+ * Splits a paragraph's inline content (preserving existing ProseMirror marks like bold/code/link
+ * and inline atomic nodes like `inline_math`, while NOT splitting on `|` inside `code` marks or `\|`)
+ * into table header cell node arrays. Returns `null` if the paragraph isn't a valid `|...|` line.
+ */
+function splitParagraphInlineCells(para: PMNode, enableInlineMath: boolean): PMNode[][] | null {
+  const rawText = para.textBetween(0, para.content.size, '\uFFFC', '\uFFFC')
+  const trimmed = rawText.trim()
+  if (!trimmed.startsWith('|') || !trimmed.endsWith('|')) return null
+
+  // Reject escaped trailing pipe `\|`
+  const innerRaw = trimmed.slice(1, -1)
+  let trailingBs = 0
+  for (let i = innerRaw.length - 1; i >= 0 && innerRaw[i] === '\\'; i--) trailingBs += 1
+  if (trailingBs % 2 === 1) return null
+
+  // Mask raw inline code / math spans ONLY inside plain unmarked text segments
+  const rawCells: PMNode[][] = [[]]
+  let inCodeSpan = false
+  let inMathSpan = false
+
+  para.forEach((child) => {
+    if (!child.isText) {
+      rawCells[rawCells.length - 1].push(child)
+      return
+    }
+    const text = child.text || ''
+    const hasCodeMark = child.marks.some((m) => m.type === markoraSchema.marks.code)
+    if (hasCodeMark) {
+      rawCells[rawCells.length - 1].push(child)
+      return
+    }
+
+    let buf = ''
+    const flushBuf = (): void => {
+      if (buf) {
+        rawCells[rawCells.length - 1].push(markoraSchema.text(buf, child.marks))
+        buf = ''
+      }
+    }
+
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i]
+      if (ch === '\\' && i + 1 < text.length && (text[i + 1] === '|' || text[i + 1] === '\\' || text[i + 1] === '$')) {
+        buf += text[i + 1] === '|' ? '|' : text[i + 1] === '\\' ? '\\' : '$'
+        i += 1
+        continue
+      }
+      if (!inMathSpan && ch === '`') {
+        inCodeSpan = !inCodeSpan
+        buf += ch
+        continue
+      }
+      if (enableInlineMath && !inCodeSpan && ch === '$') {
+        inMathSpan = !inMathSpan
+        buf += ch
+        continue
+      }
+      if (!inCodeSpan && !inMathSpan && ch === '|') {
+        flushBuf()
+        rawCells.push([])
+        continue
+      }
+      buf += ch
+    }
+    flushBuf()
+  })
+
+  // Trim whitespace-only nodes before opening `|` and after closing `|`
+  const cellText = (nodes: PMNode[]): string => nodes.map((n) => (n.isText ? n.text || '' : '\uFFFC')).join('')
+  if (rawCells.length >= 2 && cellText(rawCells[0]).trim() === '') rawCells.shift()
+  if (rawCells.length >= 2 && cellText(rawCells[rawCells.length - 1]).trim() === '') rawCells.pop()
+
+  if (rawCells.length < 2) return null
+
+  // Reject pure GFM separator rows like `| --- | :---: |`
+  const plainTexts = rawCells.map((nodes) => cellText(nodes).trim())
+  const nonEmpty = plainTexts.filter((t) => t.length > 0)
+  if (nonEmpty.length > 0 && nonEmpty.every((t) => /^:?-{2,}:?$/.test(t))) {
+    return null
+  }
+
+  // Trim leading/trailing whitespace of each cell's edge text nodes
+  return rawCells.map((nodes) => {
+    const out = nodes.map((n) => n)
+    while (out.length > 0 && out[0].isText) {
+      const next = (out[0].text || '').replace(/^\s+/, '')
+      if (!next) out.shift()
+      else {
+        out[0] = markoraSchema.text(next, out[0].marks)
+        break
+      }
+    }
+    while (out.length > 0 && out[out.length - 1].isText) {
+      const last = out[out.length - 1]
+      const next = (last.text || '').replace(/\s+$/, '')
+      if (!next) out.pop()
+      else {
+        out[out.length - 1] = markoraSchema.text(next, last.marks)
+        break
+      }
+    }
+    return out
+  })
 }
 
 /**
@@ -227,6 +389,59 @@ export function createMarkdownBlockEnterCommand(getSettings: () => AppSettings):
       tr.setSelection(TextSelection.create(tr.doc, paraFrom + hr.nodeSize + 1))
       dispatch(tr.scrollIntoView())
       return true
+    }
+
+    // 6. Typora-style single-line pipe table auto-complete: `| Col1 | Col2 |` + Enter
+    if (!isInTable(state)) {
+      const inlineCells = splitParagraphInlineCells($from.parent, s.enableInlineMath)
+      if (inlineCells && inlineCells.length >= 2) {
+        if (!dispatch) return true
+        const parseOpts = {
+          enableInlineMath: s.enableInlineMath,
+          legacyInlineMathParse: s.legacyInlineMathParse,
+          enableSubscript: s.enableSubscript,
+          enableSuperscript: s.enableSuperscript,
+          enableHighlight: s.enableHighlight,
+          enableEmoji: s.enableEmojiAutoComplete,
+          remapUnicodePunctuation: s.remapUnicodePunctuation
+        }
+        const headerCells = inlineCells.map((nodes) => {
+          // If cell contains only a single unmarked text node that looks like raw inline Markdown, parse it cleanly
+          let finalNodes: PMNode[] = nodes
+          if (
+            nodes.length === 1 &&
+            nodes[0].isText &&
+            nodes[0].marks.length === 0 &&
+            nodes[0].text &&
+            /[*`~$=[\]]/.test(nodes[0].text)
+          ) {
+            const parsed = parseMarkdownToDoc(nodes[0].text, parseOpts)
+            if (parsed.firstChild && parsed.firstChild.isTextblock && parsed.firstChild.content.size > 0) {
+              const extracted: PMNode[] = []
+              parsed.firstChild.forEach((c) => extracted.push(c))
+              finalNodes = extracted
+            }
+          }
+          return markoraSchema.nodes.table_header.create(null, [
+            markoraSchema.nodes.paragraph.create(null, finalNodes.length > 0 ? finalNodes : undefined)
+          ])
+        })
+        const headerRow = markoraSchema.nodes.table_row.create(null, headerCells)
+        const bodyRow = markoraSchema.nodes.table_row.create(
+          null,
+          inlineCells.map(() =>
+            markoraSchema.nodes.table_cell.create(null, [markoraSchema.nodes.paragraph.create()])
+          )
+        )
+        const tableNode = markoraSchema.nodes.table.create(null, [headerRow, bodyRow])
+        const tr = state.tr.replaceWith(paraFrom, paraTo, tableNode)
+        const allHeadersEmpty = inlineCells.every((nodes) => nodes.length === 0)
+        // Smart caret placement matching Typora: Row 0 Col 0 if all empty, else Row 1 Col 0
+        const targetCaret = allHeadersEmpty ? paraFrom + 3 : paraFrom + 1 + headerRow.nodeSize + 3
+        tr.setSelection(TextSelection.near(tr.doc.resolve(Math.min(targetCaret, tr.doc.content.size - 1))))
+        dispatch(tr.scrollIntoView())
+        return true
+      }
     }
 
     return false
