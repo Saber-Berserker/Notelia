@@ -81,6 +81,7 @@ interface OpenTab {
   lineEnding: LineEnding
   dirty: boolean
   lastModifiedMs: number | null
+  externallyModified?: boolean
   isReadonly: boolean
   fileSize?: number
   previewTruncated?: boolean
@@ -159,6 +160,9 @@ export const App: React.FC = () => {
   const [megaMenuSection, setMegaMenuSection] = useState<MegaMenuSection>('open')
   const [findOpen, setFindOpen] = useState(false)
   const [replaceMode, setReplaceMode] = useState(false)
+  const [findFocusTrigger, setFindFocusTrigger] = useState(0)
+  const [findInitialQuery, setFindInitialQuery] = useState<string | undefined>(undefined)
+  const [activeHeadingIndex, setActiveHeadingIndex] = useState(-1)
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false)
   const [quickOpenVisible, setQuickOpenVisible] = useState(false)
   const [tableDialogOpen, setTableDialogOpen] = useState(false)
@@ -183,6 +187,8 @@ export const App: React.FC = () => {
   const closingGuardRef = useRef<boolean>(false)
   const dropDecisionResolverRef = useRef<((res: DropDecisionResult) => void) | null>(null)
   const tabsRef = useRef<OpenTab[]>(tabs)
+  const activeTabIdRef = useRef<string>(activeTabId)
+  activeTabIdRef.current = activeTabId
   const activeTab = useMemo(() => tabs.find((tb) => tb.id === activeTabId) || tabs[0] || null, [tabs, activeTabId])
   tabsRef.current = tabs
 
@@ -494,9 +500,9 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (isPreferencesMode) return
     if (activeTab) {
-      void window.markoraApi.window.setTitle(`${activeTab.dirty ? '● ' : ''}${activeTab.title} — Markora`)
+      void window.markoraApi.window.setTitle(`${activeTab.dirty ? '● ' : ''}${activeTab.title} — Notelia`)
     } else {
-      void window.markoraApi.window.setTitle('Markora')
+      void window.markoraApi.window.setTitle('Notelia')
     }
     void window.markoraApi.system.updateMenuState({
       showSidebar: settings.showSidebar,
@@ -742,6 +748,7 @@ export const App: React.FC = () => {
         const proceed = await confirmAndSaveTabIfDirty(target)
         if (!proceed) return
       }
+      editorRef.current?.disposeTabState(tabId)
       setTabs((prev) => {
         const idx = prev.findIndex((tb) => tb.id === tabId)
         const next = prev.filter((tb) => tb.id !== tabId)
@@ -759,6 +766,80 @@ export const App: React.FC = () => {
       })
     },
     [activeTabId, confirmAndSaveTabIfDirty]
+  )
+
+  const checkTabExternalChange = useCallback(async (tab: OpenTab | null) => {
+    if (!tab || !tab.filePath || tab.tabKind === 'image' || tab.tabKind === 'binary') return
+    try {
+      const res = await window.markoraApi.document.checkExternalChange(tab.filePath, tab.lastModifiedMs)
+      if (res.changed) {
+        setTabs((prev) =>
+          prev.map((tb) => (tb.id === tab.id && !tb.externallyModified ? { ...tb, externallyModified: true } : tb))
+        )
+      }
+    } catch {
+      // ignore transient stat errors
+    }
+  }, [])
+
+  const selectTab = useCallback(
+    async (nextId: string) => {
+      if (nextId === activeTabId) return
+      const current = tabsRef.current.find((tb) => tb.id === activeTabId)
+      if (current && settings.saveFileOnSwitch && current.dirty && current.filePath && !current.isReadonly && !settings.readonlyMode) {
+        await saveTab(current, { silent: true })
+      }
+      setActiveTabId(nextId)
+      const incoming = tabsRef.current.find((tb) => tb.id === nextId) || null
+      void checkTabExternalChange(incoming)
+    },
+    [activeTabId, checkTabExternalChange, saveTab, settings.readonlyMode, settings.saveFileOnSwitch]
+  )
+
+  const closeOtherTabs = useCallback(
+    async (keepId: string) => {
+      const others = tabsRef.current.filter((tb) => tb.id !== keepId)
+      for (const tb of others) {
+        await closeTab(tb.id)
+      }
+      setActiveTabId(keepId)
+    },
+    [closeTab]
+  )
+
+  const closeRightTabs = useCallback(
+    async (pivotId: string) => {
+      const idx = tabsRef.current.findIndex((tb) => tb.id === pivotId)
+      if (idx < 0) return
+      const right = tabsRef.current.slice(idx + 1)
+      for (const tb of right) {
+        await closeTab(tb.id)
+      }
+    },
+    [closeTab]
+  )
+
+  const reloadActiveTabFromDisk = useCallback(
+    async (encodingOverride?: string) => {
+      if (!activeTab?.filePath) return
+      if (activeTab.dirty) {
+        const msg =
+          settings.locale === 'zh-CN'
+            ? `「${activeTab.title}」有未保存的修改，重新加载将覆盖当前内容，确定继续吗？`
+            : `"${activeTab.title}" has unsaved changes. Reloading will overwrite them. Continue?`
+        if (!window.confirm(msg)) return
+      }
+      const enc = encodingOverride || activeTab.encoding
+      const reloaded = await window.markoraApi.document.readFile(activeTab.filePath, enc)
+      setTabs((prev) =>
+        prev.map((tb) =>
+          tb.id === activeTab.id ? { ...reloaded, id: tb.id, externallyModified: false } : tb
+        )
+      )
+      editorRef.current?.loadMarkdown(reloaded.content)
+      showToast(settings.locale === 'zh-CN' ? '已从磁盘重新加载' : 'Reloaded from disk')
+    },
+    [activeTab, settings.locale, showToast]
   )
 
   const switchFolder = useCallback(
@@ -817,9 +898,11 @@ export const App: React.FC = () => {
   const handleExport = useCallback(
     async (profileId: string) => {
       if (!activeTab) return
+      const isZh = settings.locale === 'zh-CN'
       const markdown = editorRef.current ? editorRef.current.getMarkdown() : activeTab.content
       const renderedHtml = editorRef.current ? editorRef.current.getRenderedHtml() : ''
       const { themeCss } = await window.markoraApi.themes.readCss(effectiveThemeId)
+      showToast(isZh ? '正在导出…' : 'Exporting…')
       const res = await window.markoraApi.export.runExport({
         profileId,
         filePath: activeTab.filePath,
@@ -830,12 +913,12 @@ export const App: React.FC = () => {
         themeCss
       })
       if (res.ok && res.outputPath) {
-        showToast(`Exported: ${res.outputPath}`)
+        showToast(isZh ? `导出成功：${res.outputPath}` : `Exported: ${res.outputPath}`)
       } else if (res.error && res.error !== 'Canceled') {
-        showToast(res.error)
+        showToast(isZh ? `导出失败：${res.error}` : res.error)
       }
     },
-    [activeTab, effectiveThemeId, showToast]
+    [activeTab, effectiveThemeId, settings.locale, showToast]
   )
 
   const handleImport = useCallback(
@@ -1105,6 +1188,18 @@ export const App: React.FC = () => {
     settings.recoverUnsavedDrafts
   ])
 
+  // Check for external disk changes when window regains focus (never auto-reloads; shows FooterBar badge only)
+  useEffect(() => {
+    if (isPreferencesMode) return
+    const onFocus = (): void => {
+      if (activeTab?.filePath) {
+        void checkTabExternalChange(activeTab)
+      }
+    }
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
+  }, [activeTab, checkTabExternalChange, isPreferencesMode])
+
   // Flush auto-save immediately when window loses focus (Alt+Tab / clicking another app)
   useEffect(() => {
     if (isPreferencesMode) return
@@ -1234,14 +1329,22 @@ export const App: React.FC = () => {
           editorRef.current?.execCommand('edit:select-all')
           return
         }
-        case 'edit:find':
+        case 'edit:find': {
+          const sel = editorRef.current?.getSelectedText() || ''
+          setFindInitialQuery(sel && !sel.includes('\n') && sel.length <= 120 ? sel : undefined)
           setReplaceMode(false)
           setFindOpen(true)
+          setFindFocusTrigger((n) => n + 1)
           return
-        case 'edit:replace':
+        }
+        case 'edit:replace': {
+          const sel = editorRef.current?.getSelectedText() || ''
+          setFindInitialQuery(sel && !sel.includes('\n') && sel.length <= 120 ? sel : undefined)
           setReplaceMode(true)
           setFindOpen(true)
+          setFindFocusTrigger((n) => n + 1)
           return
+        }
         case 'sidebar:search':
           setGlobalSearchOpen(true)
           return
@@ -1377,8 +1480,20 @@ export const App: React.FC = () => {
     if (isPreferencesMode) return
     const bindings = mergeKeyBindings(settings.keyBinding)
     const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.isComposing || e.keyCode === 229) return
       const targetEl = e.target as HTMLElement | null
       if (targetEl?.closest('[data-shortcut-recorder="true"]')) {
+        return
+      }
+      // Ctrl+Tab / Ctrl+Shift+Tab cycles open tabs (read live refs so closure is never stale)
+      if (e.ctrlKey && e.key === 'Tab' && settings.enableTabs && tabsRef.current.length > 1) {
+        e.preventDefault()
+        e.stopPropagation()
+        const list = tabsRef.current
+        const curIdx = list.findIndex((tb) => tb.id === activeTabIdRef.current)
+        const step = e.shiftKey ? -1 : 1
+        const nextIdx = ((curIdx < 0 ? 0 : curIdx) + step + list.length) % list.length
+        void selectTab(list[nextIdx].id)
         return
       }
       if (e.key === 'Escape') {
@@ -1393,6 +1508,7 @@ export const App: React.FC = () => {
         if (findOpen) {
           setFindOpen(false)
           editorRef.current?.clearSearch()
+          editorRef.current?.focus()
           return
         }
       }
@@ -1460,7 +1576,7 @@ export const App: React.FC = () => {
       window.removeEventListener('keydown', onKeyDown, true)
       window.removeEventListener('wheel', onWheel)
     }
-  }, [createNewDocument, dispatchCommand, findOpen, globalSearchOpen, isPreferencesMode, megaMenuOpen, settings, sourceMode])
+  }, [createNewDocument, dispatchCommand, findOpen, globalSearchOpen, isPreferencesMode, megaMenuOpen, selectTab, settings, sourceMode])
 
   // Unibody quick popup menus (multi-level hover-cascading submenus with live custom shortcuts)
   const handleQuickMenuClick = async (
@@ -1574,8 +1690,26 @@ export const App: React.FC = () => {
         initialValue: node.name,
         onConfirm: async (newName) => {
           const res = await window.markoraApi.library.renameItem(node.path, newName)
-          if (res.ok) await refreshWorkspaceListing(workspaceFoldersRef.current, { includeFlat: !settings.useTreeStyle })
-          else if (res.error) showToast(res.error)
+          if (res.ok && res.newPath) {
+            const oldNorm = normalizeFsPath(node.path).toLowerCase()
+            const oldPrefix = oldNorm.endsWith('\\') || oldNorm.endsWith('/') ? oldNorm : `${oldNorm}${node.path.includes('\\') ? '\\' : '/'}`
+            setTabs((prev) =>
+              prev.map((tb) => {
+                if (!tb.filePath) return tb
+                const tbNorm = normalizeFsPath(tb.filePath).toLowerCase()
+                if (tbNorm === oldNorm) {
+                  const newTitle = res.newPath!.split(/[\\/]/).pop() || tb.title
+                  return { ...tb, filePath: res.newPath!, title: newTitle }
+                }
+                if (node.isDirectory && tbNorm.startsWith(oldPrefix)) {
+                  const rel = tb.filePath.slice(node.path.length)
+                  return { ...tb, filePath: `${res.newPath!}${rel}` }
+                }
+                return tb
+              })
+            )
+            await refreshWorkspaceListing(workspaceFoldersRef.current, { includeFlat: !settings.useTreeStyle })
+          } else if (res.error) showToast(res.error)
         }
       })
     } else if (action === 'duplicate') {
@@ -1584,8 +1718,30 @@ export const App: React.FC = () => {
       else if (res.error) showToast(res.error)
     } else if (action === 'trash') {
       const res = await window.markoraApi.library.trashItem(node.path)
-      if (res.ok) await refreshWorkspaceListing(workspaceFoldersRef.current, { includeFlat: !settings.useTreeStyle })
-      else if (res.error) showToast(res.error)
+      if (res.ok) {
+        const oldNorm = normalizeFsPath(node.path).toLowerCase()
+        const oldPrefix = oldNorm.endsWith('\\') || oldNorm.endsWith('/') ? oldNorm : `${oldNorm}${node.path.includes('\\') ? '\\' : '/'}`
+        let detachedAny = false
+        setTabs((prev) =>
+          prev.map((tb) => {
+            if (!tb.filePath) return tb
+            const tbNorm = normalizeFsPath(tb.filePath).toLowerCase()
+            if (tbNorm === oldNorm || (node.isDirectory && tbNorm.startsWith(oldPrefix))) {
+              detachedAny = true
+              return { ...tb, filePath: null, dirty: true, externallyModified: false }
+            }
+            return tb
+          })
+        )
+        if (detachedAny) {
+          showToast(
+            loc === 'zh-CN'
+              ? '文件已移至回收站，打开的标签页已转为未保存副本'
+              : 'Moved to Trash — open tab detached as unsaved copy'
+          )
+        }
+        await refreshWorkspaceListing(workspaceFoldersRef.current, { includeFlat: !settings.useTreeStyle })
+      } else if (res.error) showToast(res.error)
     } else if (action === 'copy-path') {
       await window.markoraApi.system.copyToClipboard({ text: node.path })
       showToast('Path copied')
@@ -1986,9 +2142,12 @@ export const App: React.FC = () => {
         <TabBar
           tabs={tabDescriptors}
           activeTabId={activeTab?.id || ''}
+          locale={settings.locale}
           multiWorkspaceActive={multiWorkspaceTabsActive}
-          onSelectTab={setActiveTabId}
+          onSelectTab={(id) => void selectTab(id)}
           onCloseTab={(id) => void closeTab(id)}
+          onCloseOthers={(id) => void closeOtherTabs(id)}
+          onCloseRight={(id) => void closeRightTabs(id)}
           onNewTab={() => void createNewDocument(true)}
         />
       )}
@@ -2016,6 +2175,7 @@ export const App: React.FC = () => {
               expandedDirs={expandedDirs}
               flatFiles={flatFiles}
               outline={outline}
+              activeHeadingIndex={activeHeadingIndex}
               onChangeWorkspaceViewMode={handleChangeWorkspaceViewMode}
               onToggleShowAllDrives={handleToggleShowAllDrives}
               onToggleDirExpand={handleToggleDirExpand}
@@ -2078,12 +2238,15 @@ export const App: React.FC = () => {
           <FindReplacePanel
             open={findOpen}
             replaceMode={replaceMode}
+            focusTrigger={findFocusTrigger}
+            initialQuery={findInitialQuery}
             locale={settings.locale}
             onSearch={(params) => editorRef.current?.updateSearch(params) || { total: 0, current: 0 }}
             onReplace={(rep, all) => editorRef.current?.replaceSearchMatch(rep, all) || 0}
             onClose={() => {
               setFindOpen(false)
               editorRef.current?.clearSearch()
+              editorRef.current?.focus()
             }}
           />
 
@@ -2105,7 +2268,6 @@ export const App: React.FC = () => {
             ) : (
               <MarkoraEditor
                 ref={editorRef}
-                key={activeTab.id}
                 docId={activeTab.id}
                 initialMarkdown={activeTab.content}
                 documentPath={activeTab.filePath}
@@ -2116,15 +2278,17 @@ export const App: React.FC = () => {
                 onChangeMarkdown={(md, nextOutline, nextStats) => {
                   setOutline(nextOutline)
                   setStats(nextStats)
+                  const targetId = activeTabIdRef.current
                   setTabs((prev) =>
                     prev.map((tb) => {
-                      if (tb.id !== activeTab.id) return tb
+                      if (tb.id !== targetId) return tb
                       const changed = tb.content !== md
                       return changed ? { ...tb, content: md, dirty: true } : tb
                     })
                   )
                 }}
                 onStatsChange={setStats}
+                onActiveHeadingChange={setActiveHeadingIndex}
                 onRequestInsertTable={() => setTableDialogOpen(true)}
                 onRequestInsertLink={() => {
                   setPromptConfig({
@@ -2205,6 +2369,8 @@ export const App: React.FC = () => {
         <FooterBar
           settings={settings}
           sourceMode={sourceMode}
+          readonly={Boolean(settings.readonlyMode || activeTab?.isReadonly)}
+          externallyModified={Boolean(activeTab?.externallyModified)}
           stats={
             activeTab
               ? stats
@@ -2224,7 +2390,20 @@ export const App: React.FC = () => {
           onToggleLineEnding={() =>
             activeTab && void dispatchCommand('doc:line-ending', activeTab.lineEnding === 'crlf' ? 'lf' : 'crlf')
           }
-          onChangeSpellLang={(lang) => updateSettings({ spellCheckLang: lang })}
+          onChangeSpellLang={(lang) => {
+            updateSettings({ spellCheckLang: lang })
+            void window.markoraApi.window.setSpellCheckLang?.(lang)
+          }}
+          onChangeEncoding={(enc) => {
+            if (!activeTab) return
+            if (activeTab.filePath) {
+              void reloadActiveTabFromDisk(enc)
+            } else {
+              setTabs((prev) => prev.map((tb) => (tb.id === activeTab.id ? { ...tb, encoding: enc } : tb)))
+            }
+          }}
+          onResetZoom={() => void window.markoraApi.window.setZoomFactor(1)}
+          onReloadExternalChange={() => void reloadActiveTabFromDisk()}
         />
       )}
 

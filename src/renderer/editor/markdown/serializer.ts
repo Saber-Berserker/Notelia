@@ -132,8 +132,9 @@ export function serializeInlineWithTargetOffset(
           const imgTag = `<img ${attrs.join(' ')} />`
           out += align && parent.childCount === 1 ? `<p align="${align}">${imgTag}</p>` : imgTag
         } else {
+          const safeSrc = /[\s()]/.test(src) && !(src.startsWith('<') && src.endsWith('>')) ? `<${src}>` : src
           const titlePart = title ? ` "${title.replace(/"/g, '\\"')}"` : ''
-          out += `![${alt}](${src}${titlePart})`
+          out += `![${alt}](${safeSrc}${titlePart})`
         }
         break
       }

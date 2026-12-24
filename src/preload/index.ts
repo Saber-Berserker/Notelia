@@ -55,6 +55,7 @@ const api: MarkoraApi = {
     openPreferencesWindow: (section) => ipcRenderer.invoke('window:open-preferences', section),
     toggleDevTools: () => ipcRenderer.invoke('window:toggle-devtools'),
     setTitle: (title) => ipcRenderer.invoke('window:set-title', title),
+    setSpellCheckLang: (lang) => ipcRenderer.invoke('window:set-spellcheck-lang', lang),
     onStateChanged: (cb) => subscribe('window:state-changed', cb),
     onMenuCommand: (cb) => subscribe('menu:command', cb),
     onOpenFileRequest: (cb) => subscribe('window:open-file-request', cb),

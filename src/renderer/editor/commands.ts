@@ -530,7 +530,9 @@ export function moveTableCol(dir: -1 | 1): CommandFn {
     }
     if (tableDepth < 0 || rowDepth < 0) return false
     const table = $pos.node(tableDepth)
+    const rowIdx = $pos.index(tableDepth)
     const colIdx = $pos.index(rowDepth)
+    const cellInnerOffset = $pos.parentOffset
     const firstRow = table.child(0)
     const targetIdx = colIdx + dir
     if (targetIdx < 0 || targetIdx >= firstRow.childCount) return false
@@ -548,7 +550,22 @@ export function moveTableCol(dir: -1 | 1): CommandFn {
     }
     const newTable = markoraSchema.nodes.table.create(table.attrs, newRows)
     const tableStart = $pos.before(tableDepth)
-    dispatch(state.tr.replaceWith(tableStart, tableStart + table.nodeSize, newTable))
+    const tr = state.tr.replaceWith(tableStart, tableStart + table.nodeSize, newTable)
+    // Retain caret inside the moved column & row
+    let targetPos = tableStart + 1
+    for (let r = 0; r < rowIdx && r < newTable.childCount; r++) {
+      targetPos += newTable.child(r).nodeSize
+    }
+    targetPos += 1 // enter table_row
+    const movedRow = newTable.child(Math.min(rowIdx, newTable.childCount - 1))
+    for (let c = 0; c < targetIdx && c < movedRow.childCount; c++) {
+      targetPos += movedRow.child(c).nodeSize
+    }
+    const movedCell = movedRow.child(Math.min(targetIdx, movedRow.childCount - 1))
+    const maxOffset = Math.max(0, movedCell.textContent.length)
+    const caretPos = Math.min(targetPos + 2 + Math.min(cellInnerOffset, maxOffset), tr.doc.content.size - 1)
+    tr.setSelection(TextSelection.near(tr.doc.resolve(caretPos)))
+    dispatch(tr.scrollIntoView())
     return true
   }
 }

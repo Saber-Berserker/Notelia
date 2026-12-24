@@ -1,15 +1,19 @@
-import { EditorState as CMState, Compartment, type ChangeSpec, type Extension } from '@codemirror/state'
-import { EditorView as CMView, keymap as cmKeymap, lineNumbers, drawSelection } from '@codemirror/view'
+import { EditorState as CMState, Compartment, RangeSetBuilder, StateEffect, StateField, type ChangeSpec, type Extension } from '@codemirror/state'
+import { Decoration, EditorView as CMView, keymap as cmKeymap, lineNumbers, drawSelection, type DecorationSet } from '@codemirror/view'
 import {
   defaultKeymap,
   deleteLine,
+  history,
+  historyKeymap,
   indentMore,
   indentLess,
   indentWithTab,
   moveLineDown,
   moveLineUp,
+  redo as cmRedo,
   selectLine,
-  toggleComment
+  toggleComment,
+  undo as cmUndo
 } from '@codemirror/commands'
 import { closeBrackets, closeBracketsKeymap } from '@codemirror/autocomplete'
 import {
@@ -364,13 +368,70 @@ export function suggestCodeMirrorLanguages(query: string, limit = 12): CodeLangS
   return scored.slice(0, limit).map(({ entry }) => ({ id: entry.id, label: entry.label }))
 }
 
+export interface CodeBlockSearchParams {
+  query: string
+  caseSensitive: boolean
+  wholeWord: boolean
+  useRegexp: boolean
+}
+
+const setCodeSearchEffect = StateEffect.define<CodeBlockSearchParams | null>()
+
+function buildCodeSearchDecorations(docText: string, params: CodeBlockSearchParams | null): DecorationSet {
+  if (!params || !params.query) return Decoration.none
+  let regex: RegExp
+  try {
+    const raw = params.useRegexp ? params.query : params.query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const pat = params.wholeWord ? `\\b${raw}\\b` : raw
+    regex = new RegExp(pat, params.caseSensitive ? 'g' : 'gi')
+  } catch {
+    return Decoration.none
+  }
+  const builder = new RangeSetBuilder<Decoration>()
+  const mark = Decoration.mark({ class: 'search-match-highlight' })
+  let m: RegExpExecArray | null
+  let count = 0
+  while ((m = regex.exec(docText)) !== null && count < 500) {
+    if (m[0].length === 0) {
+      regex.lastIndex += 1
+      continue
+    }
+    builder.add(m.index, m.index + m[0].length, mark)
+    count += 1
+  }
+  return builder.finish()
+}
+
+const codeSearchField = StateField.define<{ params: CodeBlockSearchParams | null; decorations: DecorationSet }>({
+  create() {
+    return { params: null, decorations: Decoration.none }
+  },
+  update(prev, tr) {
+    let params = prev.params
+    let changed = false
+    for (const e of tr.effects) {
+      if (e.is(setCodeSearchEffect)) {
+        params = e.value
+        changed = true
+      }
+    }
+    if (changed || tr.docChanged) {
+      return { params, decorations: buildCodeSearchDecorations(tr.state.doc.toString(), params) }
+    }
+    return prev
+  },
+  provide: (f) => CMView.decorations.from(f, (v) => v.decorations)
+})
+
 export interface MountedCodeMirrorBlock {
   view: CMView
   applyLanguage: (lang: string) => void
   syncAppearance: (isDark: boolean, settings?: AppSettings) => void
+  setReadonly: (readonly: boolean) => void
+  setSearchHighlight: (params: CodeBlockSearchParams | null) => void
   setDocText: (text: string) => void
   setSelection: (anchor: number, head: number) => void
-  execAction: (action: 'move-up' | 'move-down' | 'select-line' | 'select-word' | 'delete-block' | 'indent' | 'outdent') => boolean
+  execAction: (action: 'move-up' | 'move-down' | 'select-line' | 'select-word' | 'delete-block' | 'indent' | 'outdent' | 'undo' | 'redo') => boolean
   focus: () => void
   isFocused: () => boolean
   getSelectionHead: () => number
@@ -383,6 +444,7 @@ export interface MountCodeMirrorBlockOptions {
   initialText: string
   initialLang: string
   isDark: boolean
+  readonly?: boolean
   settings: AppSettings
   onDocChange: (nextText: string) => void
   onEscape: (unit: 'line' | 'char', dir: -1 | 1) => boolean
@@ -397,6 +459,7 @@ export function mountCodeMirrorBlock(opts: MountCodeMirrorBlockOptions): Mounted
   const wrapCompartment = new Compartment()
   const themeCompartment = new Compartment()
   const closeBracketsCompartment = new Compartment()
+  const readonlyCompartment = new Compartment()
 
   let updating = false
   let destroyed = false
@@ -406,13 +469,19 @@ export function mountCodeMirrorBlock(opts: MountCodeMirrorBlockOptions): Mounted
   const buildCloseBracketsExt = (s: AppSettings): Extension =>
     s.autoPairBrackets ? [closeBrackets(), cmKeymap.of(closeBracketsKeymap)] : []
 
+  const buildReadonlyExt = (ro: boolean): Extension =>
+    ro ? [CMState.readOnly.of(true), CMView.editable.of(false)] : []
+
   const view: CMView = new CMView({
     parent: opts.parent,
     state: CMState.create({
       doc: opts.initialText,
       extensions: [
+        history(),
         drawSelection(),
         bracketMatching(),
+        codeSearchField,
+        readonlyCompartment.of(buildReadonlyExt(Boolean(opts.readonly))),
         closeBracketsCompartment.of(buildCloseBracketsExt(opts.settings)),
         langCompartment.of([]),
         lineNumCompartment.of(opts.settings.showLineNumbersForFence ? lineNumbers() : []),
@@ -526,6 +595,7 @@ export function mountCodeMirrorBlock(opts: MountCodeMirrorBlockOptions): Mounted
             }
           },
           indentWithTab,
+          ...historyKeymap,
           ...defaultKeymap
         ]),
         CMView.updateListener.of((update) => {
@@ -573,8 +643,18 @@ export function mountCodeMirrorBlock(opts: MountCodeMirrorBlockOptions): Mounted
       }
       view.dispatch({ effects })
     },
+    setReadonly(readonly: boolean) {
+      if (destroyed) return
+      view.dispatch({ effects: readonlyCompartment.reconfigure(buildReadonlyExt(readonly)) })
+    },
+    setSearchHighlight(params: CodeBlockSearchParams | null) {
+      if (destroyed) return
+      view.dispatch({ effects: setCodeSearchEffect.of(params) })
+    },
     execAction(action) {
       if (destroyed) return false
+      if (action === 'undo') return cmUndo(view)
+      if (action === 'redo') return cmRedo(view)
       if (action === 'move-up') return moveLineUp(view)
       if (action === 'move-down') return moveLineDown(view)
       if (action === 'select-line') return selectLine(view)

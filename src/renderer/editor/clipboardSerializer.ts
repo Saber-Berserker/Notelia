@@ -153,13 +153,28 @@ function blockToPlainText(node: PMNode, indent = '', listDepth = 0): string {
  */
 export function sliceToPlainText(slice: Slice): string {
   const parts: string[] = []
+  let hasTableRow = false
+  let hasTableCell = false
   slice.content.forEach((child) => {
-    if (child.isText || child.isInline) {
+    if (child.type === markoraSchema.nodes.table_row) {
+      hasTableRow = true
+      const cells: string[] = []
+      child.forEach((cell) => cells.push(cell.textContent.replace(/\r?\n/g, ' ')))
+      parts.push(cells.join('\t'))
+    } else if (
+      child.type === markoraSchema.nodes.table_cell ||
+      child.type === markoraSchema.nodes.table_header
+    ) {
+      hasTableCell = true
+      parts.push(child.textContent.replace(/\r?\n/g, ' '))
+    } else if (child.isText || child.isInline) {
       parts.push(child.isText ? child.text || '' : inlineToPlainText(markoraSchema.nodes.paragraph.create(null, child)))
     } else {
       parts.push(blockToPlainText(child))
     }
   })
+  if (hasTableRow) return parts.join('\n')
+  if (hasTableCell) return parts.join('\t')
   // Single inline run (e.g., partial selection inside one paragraph)
   if (slice.content.childCount > 0 && slice.content.firstChild?.isInline) {
     return parts.join('')
@@ -183,6 +198,8 @@ function getEffectiveDoc(state: EditorState, stripTrailingEphemeral: boolean): P
 function coerceFragmentToDoc(fragment: Fragment): PMNode {
   const blocks: PMNode[] = []
   let pendingInline: PMNode[] = []
+  let pendingCells: PMNode[] = []
+  let pendingRows: PMNode[] = []
 
   const flushInline = (): void => {
     if (pendingInline.length > 0) {
@@ -191,28 +208,57 @@ function coerceFragmentToDoc(fragment: Fragment): PMNode {
     }
   }
 
+  const flushCells = (): void => {
+    if (pendingCells.length > 0) {
+      const text = pendingCells.map((c) => c.textContent.replace(/\r?\n/g, ' ')).join('\t')
+      blocks.push(markoraSchema.nodes.paragraph.create(null, text ? [markoraSchema.text(text)] : []))
+      pendingCells = []
+    }
+  }
+
+  const flushRows = (): void => {
+    if (pendingRows.length > 0) {
+      blocks.push(markoraSchema.nodes.table.create(null, pendingRows))
+      pendingRows = []
+    }
+  }
+
   fragment.forEach((child) => {
-    if (child.isInline) {
-      pendingInline.push(child)
-    } else if (child.type === markoraSchema.nodes.list_item) {
+    if (child.type === markoraSchema.nodes.table_row) {
       flushInline()
-      blocks.push(markoraSchema.nodes.bullet_list.create(null, [child]))
-    } else if (child.type === markoraSchema.nodes.task_item) {
-      flushInline()
-      blocks.push(markoraSchema.nodes.task_list.create(null, [child]))
+      flushCells()
+      pendingRows.push(child)
     } else if (
-      child.type === markoraSchema.nodes.table_row ||
       child.type === markoraSchema.nodes.table_cell ||
       child.type === markoraSchema.nodes.table_header
     ) {
       flushInline()
-      blocks.push(markoraSchema.nodes.paragraph.create(null, child.textContent ? [markoraSchema.text(child.textContent)] : []))
+      flushRows()
+      pendingCells.push(child)
+    } else if (child.isInline) {
+      flushCells()
+      flushRows()
+      pendingInline.push(child)
+    } else if (child.type === markoraSchema.nodes.list_item) {
+      flushInline()
+      flushCells()
+      flushRows()
+      blocks.push(markoraSchema.nodes.bullet_list.create(null, [child]))
+    } else if (child.type === markoraSchema.nodes.task_item) {
+      flushInline()
+      flushCells()
+      flushRows()
+      blocks.push(markoraSchema.nodes.task_list.create(null, [child]))
     } else {
       flushInline()
+      flushCells()
+      flushRows()
       blocks.push(child)
     }
   })
   flushInline()
+  flushCells()
+  flushRows()
 
   if (blocks.length === 0) {
     blocks.push(markoraSchema.nodes.paragraph.create())

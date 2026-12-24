@@ -6,8 +6,17 @@ import type { LocaleCode } from '@shared/types'
 interface FindReplacePanelProps {
   open: boolean
   replaceMode: boolean
+  focusTrigger?: number
+  initialQuery?: string
   locale: LocaleCode
-  onSearch: (params: { query: string; caseSensitive: boolean; wholeWord: boolean; useRegexp: boolean; step?: number }) => {
+  onSearch: (params: {
+    query: string
+    caseSensitive: boolean
+    wholeWord: boolean
+    useRegexp: boolean
+    step?: number
+    preserveIndex?: boolean
+  }) => {
     total: number
     current: number
   }
@@ -18,6 +27,8 @@ interface FindReplacePanelProps {
 export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
   open,
   replaceMode,
+  focusTrigger = 0,
+  initialQuery,
   locale,
   onSearch,
   onReplace,
@@ -37,13 +48,31 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
   }, [replaceMode])
 
   useEffect(() => {
-    if (open) {
-      setTimeout(() => inputRef.current?.focus(), 20)
+    if (!open) return
+    const nextQ = initialQuery !== undefined && initialQuery.length > 0 ? initialQuery : query
+    if (initialQuery !== undefined && initialQuery.length > 0 && initialQuery !== query) {
+      setQuery(initialQuery)
     }
-  }, [open])
+    setTimeout(() => {
+      inputRef.current?.focus()
+      inputRef.current?.select()
+      if (nextQ) {
+        const res = onSearch({ query: nextQ, caseSensitive, wholeWord, useRegexp })
+        setMatchInfo(res)
+      }
+    }, 15)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, focusTrigger])
 
-  const triggerSearch = (q: string, cs = caseSensitive, ww = wholeWord, re = useRegexp, step?: number): void => {
-    const res = onSearch({ query: q, caseSensitive: cs, wholeWord: ww, useRegexp: re, step })
+  const triggerSearch = (
+    q: string,
+    cs = caseSensitive,
+    ww = wholeWord,
+    re = useRegexp,
+    step?: number,
+    preserveIndex?: boolean
+  ): void => {
+    const res = onSearch({ query: q, caseSensitive: cs, wholeWord: ww, useRegexp: re, step, preserveIndex })
     setMatchInfo(res)
   }
 
@@ -63,6 +92,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
             triggerSearch(e.target.value)
           }}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return
             if (e.key === 'Enter') {
               e.preventDefault()
               triggerSearch(query, caseSensitive, wholeWord, useRegexp, e.shiftKey ? -1 : 1)
@@ -125,7 +155,12 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
         >
           <ChevronDown size={14} />
         </button>
-        <button type="button" className="search-panel-btn" onClick={() => setShowReplace((v) => !v)}>
+        <button
+          type="button"
+          className="search-panel-btn"
+          style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+          onClick={() => setShowReplace((v) => !v)}
+        >
           {t(locale, 'replace')}
         </button>
         <button type="button" className="search-panel-btn" onClick={onClose}>
@@ -142,10 +177,13 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
             value={replacement}
             onChange={(e) => setReplacement(e.target.value)}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return
               if (e.key === 'Enter') {
+                e.preventDefault()
                 onReplace(replacement, false)
-                triggerSearch(query)
+                triggerSearch(query, caseSensitive, wholeWord, useRegexp, undefined, true)
               } else if (e.key === 'Escape') {
+                e.preventDefault()
                 onClose()
               }
             }}
@@ -153,9 +191,11 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
           <button
             type="button"
             className="search-panel-btn"
+            data-testid="replace-one-btn"
+            style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
             onClick={() => {
               onReplace(replacement, false)
-              triggerSearch(query)
+              triggerSearch(query, caseSensitive, wholeWord, useRegexp, undefined, true)
             }}
           >
             {t(locale, 'replace')}
@@ -164,6 +204,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
             type="button"
             className="search-panel-btn"
             data-testid="replace-all-btn"
+            style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
             onClick={() => {
               onReplace(replacement, true)
               triggerSearch(query)

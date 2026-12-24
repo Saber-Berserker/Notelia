@@ -4,10 +4,10 @@ import path from 'node:path'
 import { describe, it, expect } from 'vitest'
 import iconv from 'iconv-lite'
 import { detectBufferEncoding, detectLineEnding, normalizeLineEndings } from '@main/services/documentService'
-import { LibraryService, shouldIncludeFile, sortNodes } from '@main/services/libraryService'
+import { LibraryService, shouldIncludeFile, sortNodes, validateFileSystemName } from '@main/services/libraryService'
 import { migratePersistedSettings } from '@main/services/settingsService'
 import { extractUploadedUrl, formatMarkdownImagePath, resolveCopyDestinationDir } from '@main/services/imageService'
-import { buildStandaloneHtmlDocument } from '@main/services/exportService'
+import { buildStandaloneHtmlDocument, inlineLocalImagesAsDataUri } from '@main/services/exportService'
 import { CURRENT_SETTINGS_SCHEMA_VERSION, DEFAULT_EXPORT_PROFILES, DEFAULT_SETTINGS } from '@shared/defaults'
 import { mergeKeyBindings, parseShortcut, toElectronAccelerator } from '@shared/shortcuts'
 import { t } from '@shared/i18n'
@@ -235,6 +235,41 @@ describe('Main-process Services & Shared Contracts (OBL-02, OBL-03, OBL-10, OBL-
       expect(textRes.length).toBe(3)
       expect(textRes.map((r) => r.projectName).sort()).toEqual(['externalDocs', 'projAlpha', 'projBeta'])
       expect(textRes.every((r) => r.matches.length === 1 && r.matches[0].line === 3)).toBe(true)
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true })
+    }
+  })
+
+  it('Round 19: embeds local images as Base64 data URIs on HTML export and rejects illegal/traversal filenames', () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'notelia-r19-unit-'))
+    try {
+      // 1x1 transparent PNG
+      const pngBytes = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+        'base64'
+      )
+      const imgDir = path.join(tmpBase, 'assets')
+      fs.mkdirSync(imgDir, { recursive: true })
+      const imgPath = path.join(imgDir, 'my pic.png')
+      fs.writeFileSync(imgPath, pngBytes)
+      const mdPath = path.join(tmpBase, 'doc.md')
+
+      const htmlIn = `<p><img src="markora-local://file?path=${encodeURIComponent(imgPath)}" /></p><p><img src="assets/my%20pic.png" /></p><p><img src="https://example.com/keep.png" /></p>`
+      const htmlOut = inlineLocalImagesAsDataUri(htmlIn, mdPath)
+      expect((htmlOut.match(/data:image\/png;base64,/g) || []).length).toBe(2)
+      expect(htmlOut).toContain('https://example.com/keep.png')
+
+      // Filename validation guards
+      expect(validateFileSystemName('notes.md').ok).toBe(true)
+      expect(validateFileSystemName('..').ok).toBe(false)
+      expect(validateFileSystemName('../evil.md').ok).toBe(false)
+      expect(validateFileSystemName('bad:name?.md').ok).toBe(false)
+      expect(validateFileSystemName('CON.md').ok).toBe(false)
+      expect(validateFileSystemName('trailing.').ok).toBe(false)
+
+      const lib = new LibraryService()
+      expect(lib.createFile(tmpBase, '../escape.md').ok).toBe(false)
+      expect(lib.createFolder(tmpBase, 'bad*dir').ok).toBe(false)
     } finally {
       fs.rmSync(tmpBase, { recursive: true, force: true })
     }

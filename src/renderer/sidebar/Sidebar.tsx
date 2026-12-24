@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ChevronRight,
   ChevronDown,
@@ -75,6 +75,7 @@ interface SidebarProps {
   expandedDirs: Record<string, boolean>
   flatFiles: FileTreeNode[]
   outline: OutlineItem[]
+  activeHeadingIndex?: number
   onChangeWorkspaceViewMode: (mode: WorkspaceViewMode) => void
   onToggleShowAllDrives: () => void
   onToggleDirExpand: (dirPath: string) => void
@@ -116,6 +117,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   expandedDirs,
   flatFiles,
   outline,
+  activeHeadingIndex = -1,
   onChangeWorkspaceViewMode,
   onToggleShowAllDrives,
   onToggleDirExpand,
@@ -154,6 +156,25 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [searchResults, setSearchResults] = useState<FileSearchResult[]>([])
   const [searching, setSearching] = useState(false)
   const [footerMenuOpen, setFooterMenuOpen] = useState(false)
+  const footerMenuRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (!footerMenuOpen) return
+    const onDocDown = (e: MouseEvent): void => {
+      if (footerMenuRef.current && !footerMenuRef.current.contains(e.target as Node)) {
+        setFooterMenuOpen(false)
+      }
+    }
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') setFooterMenuOpen(false)
+    }
+    window.addEventListener('mousedown', onDocDown)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('mousedown', onDocDown)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [footerMenuOpen])
 
   const workspaceRootKeySet = useMemo(() => {
     const s = new Set<string>()
@@ -776,13 +797,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
               filteredOutline.map((item, idx) => {
                 const hasChildren =
                   settings.canCollapseOutlinePanel &&
-                  idx + 1 < outline.length &&
-                  outline[idx + 1].level > item.level
+                  idx + 1 < filteredOutline.length &&
+                  filteredOutline[idx + 1].level > item.level
                 const collapsed = Boolean(collapsedHeadings[item.id])
+                const isActiveHeading =
+                  activeHeadingIndex >= 0 && outline[activeHeadingIndex]?.id === item.id
                 return (
                   <div
                     key={item.id}
-                    className="outline-item"
+                    className={`outline-item${isActiveHeading ? ' active' : ''}`}
                     style={{ paddingLeft: 8 + (item.level - 1) * 14 }}
                     onClick={() => onJumpToOutline(item.pos)}
                   >
@@ -817,6 +840,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return
                     if (e.key === 'Enter') void executeSidebarSearch(searchQuery, caseSensitive, wholeWord, useRegexp)
                   }}
                 />
@@ -965,7 +989,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           )}
         </div>
 
-        <div style={{ position: 'relative' }}>
+        <div ref={footerMenuRef} style={{ position: 'relative' }}>
           <button
             type="button"
             className="sidebar-footer-btn"

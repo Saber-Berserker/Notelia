@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { app, BrowserWindow, dialog, shell } from 'electron'
@@ -88,6 +89,66 @@ async function attachPdfMetadataAndOutline(
   return pdfDoc.save()
 }
 
+const IMAGE_MIME_MAP: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.bmp': 'image/bmp',
+  '.ico': 'image/x-icon',
+  '.avif': 'image/avif'
+}
+
+const MAX_INLINE_IMAGE_BYTES = 25 * 1024 * 1024
+
+/**
+ * Resolves local image references (`markora-local://file?path=...`, `file://`, absolute, or relative)
+ * and embeds them as self-contained Base64 `data:` URIs for standalone HTML/PDF/PNG export.
+ */
+export function inlineLocalImagesAsDataUri(renderedHtml: string, documentFilePath?: string | null): string {
+  if (!renderedHtml || !/<img\b/i.test(renderedHtml)) return renderedHtml
+  const docDir = documentFilePath ? path.dirname(documentFilePath) : null
+
+  return renderedHtml.replace(
+    /(<img\b[^>]*\bsrc=)(["'])([^"']+)\2/gi,
+    (fullMatch, prefix: string, quote: string, rawSrc: string) => {
+      const decoded = rawSrc.replace(/&amp;/g, '&').trim()
+      if (!decoded || /^(https?:|data:|blob:)/i.test(decoded)) {
+        return fullMatch
+      }
+      let localPath: string | null = null
+      try {
+        if (/^markora-local:\/\//i.test(decoded)) {
+          const parsedUrl = new URL(decoded)
+          const p = parsedUrl.searchParams.get('path')
+          if (p) localPath = p
+        } else if (/^file:\/\//i.test(decoded)) {
+          localPath = fileURLToPath(decoded)
+        } else if (path.isAbsolute(decoded)) {
+          localPath = decoded
+        } else if (docDir) {
+          localPath = path.resolve(docDir, decodeURIComponent(decoded))
+        }
+      } catch {
+        return fullMatch
+      }
+      if (!localPath) return fullMatch
+      try {
+        const stat = fs.statSync(localPath)
+        if (!stat.isFile() || stat.size > MAX_INLINE_IMAGE_BYTES) return fullMatch
+        const ext = path.extname(localPath).toLowerCase()
+        const mime = IMAGE_MIME_MAP[ext] || 'application/octet-stream'
+        const b64 = fs.readFileSync(localPath).toString('base64')
+        return `${prefix}${quote}data:${mime};base64,${b64}${quote}`
+      } catch {
+        return fullMatch
+      }
+    }
+  )
+}
+
 export function buildStandaloneHtmlDocument(params: {
   title: string
   renderedHtml: string
@@ -117,10 +178,21 @@ html, body { margin: 0; padding: 0; background: var(--bg-color, #ffffff); color:
 .typora-export-content { flex: 1; padding: 32px 48px; }
 #write { max-width: 860px; margin: 0 auto; line-height: 1.65; }
 #write img { max-width: 100%; height: auto; }
+#write p.md-image-paragraph { text-align: center; }
+#write p.md-image-paragraph[data-align="left"] { text-align: left; }
+#write p.md-image-paragraph[data-align="right"] { text-align: right; }
 #write table { border-collapse: collapse; width: 100%; margin: 1em 0; }
 #write th, #write td { border: 1px solid #d0d7de; padding: 6px 12px; }
 #write pre { background: rgba(128,128,128,0.08); padding: 12px 16px; border-radius: 6px; overflow-x: auto; }
+#write code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 0.92em; }
+#write mark { background: #fff3a3; color: inherit; padding: 1px 3px; border-radius: 2px; }
 #write blockquote { border-left: 4px solid #dfe2e5; margin: 0 0 1em; padding: 0 1em; color: #666; }
+#write .md-task-list-item { list-style: none; display: flex; align-items: flex-start; gap: 8px; }
+#write .md-alert { border-left: 4px solid #0969da; background: rgba(9,105,218,0.06); padding: 10px 14px; border-radius: 4px; margin: 12px 0; }
+#write .md-alert-tip { border-left-color: #1a7f37; background: rgba(26,127,55,0.06); }
+#write .md-alert-important { border-left-color: #8250df; background: rgba(130,80,223,0.06); }
+#write .md-alert-warning { border-left-color: #9a6700; background: rgba(154,103,0,0.06); }
+#write .md-alert-caution { border-left-color: #cf222e; background: rgba(207,34,46,0.06); }
 ${params.themeCss}
 ${pageBreakCss}
 ${params.profile.customCss || ''}
@@ -207,12 +279,13 @@ export class ExportService {
     }
 
     const headings = extractHeadingsFromMarkdown(req.markdown)
+    const selfContainedHtml = inlineLocalImagesAsDataUri(req.renderedHtml, req.filePath)
 
     try {
       if (profile.format === 'html' || profile.format === 'html-plain') {
         const html = buildStandaloneHtmlDocument({
           title: baseName,
-          renderedHtml: req.renderedHtml,
+          renderedHtml: selfContainedHtml,
           themeCss: req.themeCss,
           profile,
           includeStyles: profile.format === 'html',
@@ -220,9 +293,9 @@ export class ExportService {
         })
         fs.writeFileSync(outputPath, html, 'utf8')
       } else if (profile.format === 'pdf') {
-        await this.exportPdf(outputPath, baseName, req.renderedHtml, req.themeCss, profile, headings)
+        await this.exportPdf(outputPath, baseName, selfContainedHtml, req.themeCss, profile, headings)
       } else if (profile.format === 'image') {
-        await this.exportImage(outputPath, baseName, req.renderedHtml, req.themeCss, profile)
+        await this.exportImage(outputPath, baseName, selfContainedHtml, req.themeCss, profile)
       } else {
         const pandocRes = await this.exportViaPandoc(outputPath, req.markdown, profile, settings)
         if (!pandocRes.ok) return pandocRes

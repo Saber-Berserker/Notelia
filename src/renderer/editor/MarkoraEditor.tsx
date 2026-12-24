@@ -1,5 +1,5 @@
 import React, { useEffect, useImperativeHandle, useRef, useState } from 'react'
-import { Fragment, Slice } from 'prosemirror-model'
+import { DOMSerializer, Fragment, Slice } from 'prosemirror-model'
 import { AllSelection, EditorState, Plugin, Selection, TextSelection } from 'prosemirror-state'
 import { Decoration, DecorationSet, EditorView } from 'prosemirror-view'
 import { baseKeymap, chainCommands, exitCode, selectAll, toggleMark } from 'prosemirror-commands'
@@ -33,6 +33,7 @@ import {
   createSearchPlugin,
   createTrailingEmptyLinePlugin,
   EPHEMERAL_NO_DIRTY_META,
+  findNearestTextblockRectForGapClick,
   handleInlineBoundaryArrowLeft,
   handleInlineBoundaryArrowRight,
   handleInlineDelimiterBackspaceCommand,
@@ -60,7 +61,9 @@ import {
   createInlineAutoReparsePlugin,
   handleHeadingStartBackspaceCommand,
   handleRawLinkCommitOnEnterCommand,
-  pasteMarkdownPlainText
+  parseTsvTableData,
+  pasteMarkdownPlainText,
+  pasteTsvIntoEditor
 } from './plugins/editorErgonomics'
 import {
   CodeBlockNodeView,
@@ -69,7 +72,9 @@ import {
   handleFocusedCodeBlockAction,
   handleFocusedCodeBlockSelectAll,
   prefetchCodeBlockRuntime,
-  refreshAllCodeBlockThemes
+  refreshAllCodeBlockReadonly,
+  refreshAllCodeBlockThemes,
+  setAllCodeBlockSearchHighlights
 } from './nodeviews/codeBlockNodeView'
 import {
   collapseAllOpenImagePanels,
@@ -130,6 +135,7 @@ import type { SourceEditorHandle } from './sourceMode'
 export interface MarkoraEditorHandle {
   loadMarkdown: (markdown: string) => void
   getMarkdown: () => string
+  getSelectedText: () => string
   getRenderedHtml: () => string
   getAllImageSources: () => string[]
   replaceImageSources: (mapping: Record<string, string>) => void
@@ -138,7 +144,15 @@ export interface MarkoraEditorHandle {
   execCommand: (command: string, payload?: unknown) => void
   jumpToPos: (pos: number) => void
   jumpToLine: (line: number) => void
-  updateSearch: (params: { query: string; caseSensitive: boolean; wholeWord: boolean; useRegexp: boolean; step?: number }) => {
+  disposeTabState: (tabId: string) => void
+  updateSearch: (params: {
+    query: string
+    caseSensitive: boolean
+    wholeWord: boolean
+    useRegexp: boolean
+    step?: number
+    preserveIndex?: boolean
+  }) => {
     total: number
     current: number
   }
@@ -157,10 +171,125 @@ interface MarkoraEditorProps {
   readonly: boolean
   onChangeMarkdown: (markdown: string, outline: OutlineItem[], stats: WordCountStats) => void
   onStatsChange: (stats: WordCountStats) => void
+  onActiveHeadingChange?: (index: number) => void
   onRequestInsertTable: () => void
   onRequestInsertLink: () => void
   onToast: (msg: string) => void
   onDropExternalFile?: (filePath: string) => void
+}
+
+interface CachedTabSnapshot {
+  pmState: EditorState
+  markdown: string
+  scrollTop: number
+  sourceCursor?: { line: number; col: number }
+}
+
+/**
+ * Given a click point (clientX, clientY), checks whether it lies horizontally beside any visible
+ * `.md-image` on the same vertical band (including outer `<content>` / `#write` margins, inline images,
+ * multi-image lines, and images inside lists/blockquotes) and places an unobstructed text caret before/after it.
+ */
+function tryPlaceCaretBesideImageAtPoint(
+  view: EditorView,
+  clientX: number,
+  clientY: number,
+  isCanvasMarginTarget: boolean
+): boolean {
+  const imageEls = Array.from(view.dom.querySelectorAll<HTMLElement>('.md-image'))
+  if (imageEls.length === 0) return false
+
+  type ImageHit = { el: HTMLElement; rect: DOMRect; pos: number }
+  const bandImages: ImageHit[] = []
+  for (const el of imageEls) {
+    const visual = (el.querySelector('.md-img-error') as HTMLElement | null)?.style.display === 'inline-block'
+      ? (el.querySelector('.md-img-error') as HTMLElement)
+      : (el.querySelector('img') as HTMLElement | null) || el
+    const rect = visual.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) continue
+    // Match vertical band with generous forgiveness when clicking horizontal whitespace beside an image
+    const vPad = isCanvasMarginTarget ? 10 : 6
+    if (clientY >= rect.top - vPad && clientY <= rect.bottom + vPad) {
+      try {
+        const pos = view.posAtDOM(el, 0)
+        // Adjust if posAtDOM landed inside/after the image node boundary
+        let nodePos = pos
+        if (view.state.doc.nodeAt(nodePos)?.type.name !== 'image') {
+          if (nodePos > 0 && view.state.doc.nodeAt(nodePos - 1)?.type.name === 'image') {
+            nodePos = nodePos - 1
+          } else {
+            continue
+          }
+        }
+        bandImages.push({ el, rect, pos: nodePos })
+      } catch {
+        continue
+      }
+    }
+  }
+
+  if (bandImages.length === 0) return false
+  bandImages.sort((a, b) => a.rect.left - b.rect.left)
+
+  const doc = view.state.doc
+  const first = bandImages[0]
+  const last = bandImages[bandImages.length - 1]
+  let targetPos: number | null = null
+
+  const isBareLeft = (p: number): boolean => {
+    const $p = doc.resolve(p)
+    return !$p.nodeBefore
+  }
+  const isBareRight = (p: number): boolean => {
+    const $p = doc.resolve(Math.min(doc.content.size, p + 1))
+    return !$p.nodeAfter
+  }
+
+  if (clientX < first.rect.left) {
+    if (isCanvasMarginTarget || isBareLeft(first.pos)) {
+      targetPos = first.pos
+    }
+  } else if (clientX > last.rect.right) {
+    if (isCanvasMarginTarget || isBareRight(last.pos)) {
+      targetPos = Math.min(doc.content.size, last.pos + 1)
+    }
+  } else if (bandImages.length >= 2) {
+    for (let i = 0; i < bandImages.length - 1; i++) {
+      const a = bandImages[i]
+      const b = bandImages[i + 1]
+      if (clientX >= a.rect.right && clientX <= b.rect.left) {
+        const distA = clientX - a.rect.right
+        const distB = b.rect.left - clientX
+        targetPos = distA <= distB ? Math.min(doc.content.size, a.pos + 1) : b.pos
+        break
+      }
+    }
+  }
+
+  if (targetPos === null) return false
+  collapseAllOpenImagePanels()
+  view.focus()
+  view.dispatch(view.state.tr.setSelection(TextSelection.create(doc, targetPos)).scrollIntoView())
+  return true
+}
+
+function escapeHtmlBasic(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+}
+
+function computeActiveHeadingIndex(doc: EditorState['doc'], pos: number, maxLevel: number): number {
+  let activeIdx = -1
+  let idx = 0
+  doc.descendants((node, nodePos) => {
+    if (node.type === markoraSchema.nodes.heading) {
+      const lvl = Number(node.attrs.level || 1)
+      if (lvl <= maxLevel) {
+        if (nodePos <= pos) activeIdx = idx
+        idx += 1
+      }
+    }
+  })
+  return activeIdx
 }
 
 export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditorProps>(function MarkoraEditor(
@@ -177,6 +306,7 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
     readonly,
     onChangeMarkdown,
     onStatsChange,
+    onActiveHeadingChange,
     onRequestInsertTable,
     onRequestInsertLink,
     onToast,
@@ -188,12 +318,19 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
   const sourceMountRef = useRef<HTMLDivElement | null>(null)
   const pmViewRef = useRef<EditorView | null>(null)
   const sourceHandleRef = useRef<SourceEditorHandle | null>(null)
+  const tabSnapshotsRef = useRef<Map<string, CachedTabSnapshot>>(new Map())
+  const mountedDocIdRef = useRef<string>(docId)
   const latestMarkdownRef = useRef<string>(initialMarkdown)
   const lastWysiwygCursorOffsetYRef = useRef<number | null>(null)
   const settingsRef = useRef<AppSettings>(settings)
   const isDarkRef = useRef<boolean>(isDark)
   const docPathRef = useRef<string | null>(documentPath)
   const readonlyRef = useRef<boolean>(readonly)
+  const onActiveHeadingChangeRef = useRef(onActiveHeadingChange)
+  const onChangeMarkdownRef = useRef(onChangeMarkdown)
+  const onStatsChangeRef = useRef(onStatsChange)
+  const onToastRef = useRef(onToast)
+  const onRequestInsertTableRef = useRef(onRequestInsertTable)
   const [activeTableInfo, setActiveTableInfo] = useState<ActiveTableInfo | null>(null)
   const [tableTick, setTableTick] = useState(0)
 
@@ -201,6 +338,11 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
   isDarkRef.current = isDark
   docPathRef.current = documentPath
   readonlyRef.current = readonly
+  onActiveHeadingChangeRef.current = onActiveHeadingChange
+  onChangeMarkdownRef.current = onChangeMarkdown
+  onStatsChangeRef.current = onStatsChange
+  onToastRef.current = onToast
+  onRequestInsertTableRef.current = onRequestInsertTable
 
   const getSerializeOptions = () => {
     const s = settingsRef.current
@@ -264,9 +406,9 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
         void window.markoraApi.images.uploadImage(localPath).then((res) => {
           if (res.ok && res.url) {
             onDone(res.url)
-            onToast('Image uploaded successfully')
+            onToastRef.current('Image uploaded successfully')
           } else {
-            onToast(res.error || 'Image upload failed')
+            onToastRef.current(res.error || 'Image upload failed')
           }
         })
       }
@@ -291,19 +433,13 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
       )
       view.focus()
     } else if (res.error) {
-      onToast(res.error)
+      onToastRef.current(res.error)
     }
   }
 
-  // Mount ProseMirror once per document tab instance
-  useEffect(() => {
-    const mountEl = pmMountRef.current
-    if (!mountEl) return
-
-    const doc = parseWithSettings(initialMarkdown)
-    latestMarkdownRef.current = initialMarkdown
-
-    const state = EditorState.create({
+  const buildEditorState = (md: string): EditorState => {
+    const doc = parseWithSettings(md)
+    return EditorState.create({
       doc,
       plugins: [
         history(),
@@ -318,12 +454,12 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
         new Plugin({
           props: {
             decorations(st) {
-              const { selection, doc } = st
+              const { selection, doc: d } = st
               if (selection.empty) return DecorationSet.empty
               const isAll = selection instanceof AllSelection
               const decos: Decoration[] = []
               const { from, to } = selection
-              doc.nodesBetween(from, to, (node, pos) => {
+              d.nodesBetween(from, to, (node, pos) => {
                 if (
                   node.type === markoraSchema.nodes.code_block ||
                   node.type === markoraSchema.nodes.math_block ||
@@ -338,7 +474,7 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
                 }
                 return true
               })
-              return decos.length > 0 ? DecorationSet.create(doc, decos) : DecorationSet.empty
+              return decos.length > 0 ? DecorationSet.create(d, decos) : DecorationSet.empty
             }
           }
         }),
@@ -393,6 +529,16 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
         keymap(baseKeymap)
       ]
     })
+  }
+
+  // Mount ProseMirror once and preserve per-tab EditorState (Undo/Redo, selection, scrollTop) across tab switches
+  useEffect(() => {
+    const mountEl = pmMountRef.current
+    if (!mountEl) return
+
+    const state = buildEditorState(initialMarkdown)
+    latestMarkdownRef.current = initialMarkdown
+    mountedDocIdRef.current = docId
 
     const view = new EditorView(mountEl, {
       state,
@@ -429,9 +575,12 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
           const md = serializeCurrent(view)
           latestMarkdownRef.current = md
           const outline = extractOutline(nextState.doc, settingsRef.current.outlineMaxLevel)
-          onChangeMarkdown(md, outline, stats)
+          onChangeMarkdownRef.current(md, outline, stats)
         } else if (tr.selectionSet) {
-          onStatsChange(stats)
+          onStatsChangeRef.current(stats)
+          onActiveHeadingChangeRef.current?.(
+            computeActiveHeadingIndex(nextState.doc, nextState.selection.head, settingsRef.current.outlineMaxLevel)
+          )
         }
 
         // Track live WYSIWYG cursor viewport Y before Ctrl+/ hides #write
@@ -465,28 +614,20 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
           if (evt.button !== 0 || readonlyRef.current) return false
           const target = evt.target as HTMLElement | null
           if (!target) return false
-          // Clicking empty left/right margin of a standalone image paragraph places caret cleanly BEFORE/AFTER the image
-          if (target.classList.contains('md-image-paragraph')) {
-            const imgWrap = target.querySelector('.md-image') as HTMLElement | null
-            if (imgWrap) {
-              const imgRect = imgWrap.getBoundingClientRect()
-              const paraPos = v.posAtDOM(target, 0)
-              if (evt.clientX <= imgRect.left) {
-                evt.preventDefault()
-                collapseAllOpenImagePanels()
-                v.focus()
-                v.dispatch(v.state.tr.setSelection(TextSelection.create(v.state.doc, paraPos)).scrollIntoView())
-                return true
-              }
-              if (evt.clientX >= imgRect.right) {
-                evt.preventDefault()
-                collapseAllOpenImagePanels()
-                v.focus()
-                const afterPos = Math.min(v.state.doc.content.size, paraPos + 1)
-                v.dispatch(v.state.tr.setSelection(TextSelection.create(v.state.doc, afterPos)).scrollIntoView())
-                return true
-              }
-            }
+          if (target.closest('.md-image, .cm-editor, .md-rawblock-panel, button, input, textarea, select')) {
+            return false
+          }
+          const isParaOrMargin =
+            target.classList.contains('md-image-paragraph') ||
+            target.id === 'write' ||
+            target === v.dom ||
+            target.tagName === 'P' ||
+            target.tagName === 'LI' ||
+            target.tagName === 'BLOCKQUOTE'
+          if (isParaOrMargin && tryPlaceCaretBesideImageAtPoint(v, evt.clientX, evt.clientY, target.classList.contains('md-image-paragraph'))) {
+            evt.preventDefault()
+            evt.stopPropagation()
+            return true
           }
           return false
         },
@@ -605,12 +746,26 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
               }
             }
           }
-          // H2 (Typora habit): Parse plain-text Markdown on Ctrl+V when clipboard has no text/html
-          if (!readonlyRef.current && !clip.getData('text/html')) {
+          // Office cross-app paste: Excel/WPS TSV tables & plain-text Markdown
+          if (!readonlyRef.current) {
             const plainText = clip.getData('text/plain')
-            if (plainText && pasteMarkdownPlainText(v, plainText, getParseOptions())) {
-              evt.preventDefault()
-              return true
+            const htmlText = clip.getData('text/html')
+            const inTableNow = isInTable(v.state)
+            const inCodeNow = Boolean(v.state.selection.$from.parent.type.spec.code)
+            if (plainText && !inCodeNow) {
+              const isExcelHtml = /urn:schemas-microsoft-com:office:excel|ProgId[^>]*Excel|<table\b/i.test(htmlText || '')
+              const shouldTryTsv = !htmlText || (inTableNow && isExcelHtml)
+              if (shouldTryTsv) {
+                const tsvRows = parseTsvTableData(plainText, inTableNow)
+                if (tsvRows && pasteTsvIntoEditor(v, tsvRows)) {
+                  evt.preventDefault()
+                  return true
+                }
+              }
+              if (!htmlText && pasteMarkdownPlainText(v, plainText, getParseOptions())) {
+                evt.preventDefault()
+                return true
+              }
             }
           }
           return false
@@ -622,9 +777,9 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
 
     const initOutline = extractOutline(view.state.doc, settingsRef.current.outlineMaxLevel)
     const initStats = computeWordCount(view.state.doc, view.state.selection, settingsRef.current.wordsPerMinute)
-    onStatsChange(initStats)
+    onStatsChangeRef.current(initStats)
     // Notify parent with initial outline without marking dirty
-    onChangeMarkdown(initialMarkdown, initOutline, initStats)
+    onChangeMarkdownRef.current(initialMarkdown, initOutline, initStats)
 
     // Warm CodeMirror 6 runtime during idle time after first paint so creating code blocks is instant
     const idleTimer = window.setTimeout(() => prefetchCodeBlockRuntime(), 600)
@@ -660,6 +815,57 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
       view.destroy()
       pmViewRef.current = null
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // Swap per-tab EditorState seamlessly when switching tabs (preserving Undo/Redo, caret & scrollTop!)
+  useEffect(() => {
+    const view = pmViewRef.current
+    if (!view) return
+    const prevDocId = mountedDocIdRef.current
+    if (prevDocId === docId) return
+
+    // Save outgoing tab snapshot
+    tabSnapshotsRef.current.set(prevDocId, {
+      pmState: view.state,
+      markdown: latestMarkdownRef.current,
+      scrollTop: contentScrollRef.current?.scrollTop ?? 0,
+      sourceCursor: sourceHandleRef.current?.getCursor()
+    })
+
+    // Restore or create incoming tab state
+    mountedDocIdRef.current = docId
+    const cached = tabSnapshotsRef.current.get(docId)
+    const nextState =
+      cached && cached.markdown === initialMarkdown ? cached.pmState : buildEditorState(initialMarkdown)
+    latestMarkdownRef.current = initialMarkdown
+    view.updateState(nextState)
+    setActiveTableInfo(getActiveTableInfo(nextState))
+
+    const nextOutline = extractOutline(nextState.doc, settingsRef.current.outlineMaxLevel)
+    const nextStats = computeWordCount(nextState.doc, nextState.selection, settingsRef.current.wordsPerMinute)
+    onStatsChangeRef.current(nextStats)
+    onActiveHeadingChangeRef.current?.(
+      computeActiveHeadingIndex(nextState.doc, nextState.selection.head, settingsRef.current.outlineMaxLevel)
+    )
+    onChangeMarkdownRef.current(initialMarkdown, nextOutline, nextStats)
+
+    if (sourceHandleRef.current) {
+      sourceHandleRef.current.setValue(initialMarkdown)
+      if (cached?.sourceCursor) {
+        sourceHandleRef.current.setCursor(cached.sourceCursor)
+      }
+      sourceHandleRef.current.focus()
+    } else {
+      view.focus()
+    }
+
+    const targetScroll = cached?.scrollTop ?? 0
+    requestAnimationFrame(() => {
+      if (contentScrollRef.current && mountedDocIdRef.current === docId) {
+        contentScrollRef.current.scrollTop = targetScroll
+      }
+    })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [docId])
 
@@ -730,11 +936,12 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
           const parsed = parseWithSettings(nextText)
           const outline = extractOutline(parsed, settingsRef.current.outlineMaxLevel)
           const stats = computeWordCount(parsed, undefined, settingsRef.current.wordsPerMinute)
-          onChangeMarkdown(nextText, outline, stats)
+          onChangeMarkdownRef.current(nextText, outline, stats)
         },
         initialCursor,
         desiredSourceOffsetY,
-        () => settingsRef.current.lineWiseCopyCut
+        () => settingsRef.current.lineWiseCopyCut,
+        readonlyRef.current
       )
       localHandle = handle
       sourceHandleRef.current = handle
@@ -836,6 +1043,11 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
     settings.codeIndentSize,
     settings.indentByTab
   ])
+
+  useEffect(() => {
+    sourceHandleRef.current?.setReadonly(readonly)
+    refreshAllCodeBlockReadonly(readonly)
+  }, [readonly])
 
   const executeEditorCommand = (command: string, payload?: unknown): boolean => {
     const view = pmViewRef.current
@@ -945,6 +1157,48 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
       return true
     }
 
+    if (command === 'edit:undo' || command === 'edit:redo') {
+      const action = command === 'edit:undo' ? 'undo' : 'redo'
+      if (src) return src.execAction(action)
+      if (handleFocusedCodeBlockAction(action)) return true
+      if (!view) return false
+      const fn = action === 'undo' ? undo : redo
+      const ok = fn(view.state, view.dispatch)
+      if (ok) view.focus()
+      return ok
+    }
+
+    if (src && (command === 'edit:copy-markdown' || command === 'edit:copy-plain')) {
+      const sel = src.getSelectedText()
+      const text = sel || src.getValue()
+      void window.markoraApi.system.copyToClipboard({ text })
+      onToastRef.current(
+        settingsRef.current.locale === 'zh-CN'
+          ? command === 'edit:copy-markdown'
+            ? '已复制为 Markdown'
+            : '已复制为纯文本'
+          : command === 'edit:copy-markdown'
+            ? 'Copied as Markdown'
+            : 'Copied as Plain Text'
+      )
+      return true
+    }
+
+    if (src && command === 'edit:paste-plain') {
+      if (readonlyRef.current) return false
+      void window.markoraApi.system.readClipboard().then((clip) => {
+        if (!clip.text || readonlyRef.current) return
+        const cm = src.view
+        const sel = cm.state.selection.main
+        cm.dispatch({
+          changes: { from: sel.from, to: sel.to, insert: clip.text.replace(/\r\n/g, '\n') },
+          selection: { anchor: sel.from + clip.text.replace(/\r\n/g, '\n').length }
+        })
+        cm.focus()
+      })
+      return true
+    }
+
     if (!view) return false
     const run = (fn: (s: EditorState, d?: EditorView['dispatch'], v?: EditorView) => boolean): boolean => {
       const ok = fn(view.state, view.dispatch, view)
@@ -961,13 +1215,13 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
         const ephemeral = Boolean(trailingEmptyLinePluginKey.getState(view.state)?.active)
         const text = serializeSelectionToMarkdown(view.state, getSerializeOptions(), ephemeral)
         void window.markoraApi.system.copyToClipboard({ text })
-        onToast(settingsRef.current.locale === 'zh-CN' ? '已复制为 Markdown' : 'Copied as Markdown')
+        onToastRef.current(settingsRef.current.locale === 'zh-CN' ? '已复制为 Markdown' : 'Copied as Markdown')
         return true
       }
       case 'edit:copy-html': {
         const html = pmMountRef.current?.querySelector('.ProseMirror')?.innerHTML || ''
         void window.markoraApi.system.copyToClipboard({ text: html, html })
-        onToast(settingsRef.current.locale === 'zh-CN' ? '已复制为 HTML' : 'Copied as HTML')
+        onToastRef.current(settingsRef.current.locale === 'zh-CN' ? '已复制为 HTML' : 'Copied as HTML')
         return true
       }
       case 'edit:copy-plain': {
@@ -982,7 +1236,7 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
           ? sliceToPlainText(view.state.doc.slice(0, view.state.doc.content.size))
           : payloadObj.plainText
         void window.markoraApi.system.copyToClipboard({ text })
-        onToast(settingsRef.current.locale === 'zh-CN' ? '已复制为纯文本' : 'Copied as Plain Text')
+        onToastRef.current(settingsRef.current.locale === 'zh-CN' ? '已复制为纯文本' : 'Copied as Plain Text')
         return true
       }
       case 'edit:paste-plain':
@@ -1015,7 +1269,7 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
           const p = payload as { rows: number; cols: number }
           return run(insertTable(p.rows, p.cols))
         }
-        onRequestInsertTable()
+        onRequestInsertTableRef.current()
         return true
       case 'para:code-block':
         return run(insertCodeBlock(typeof payload === 'string' ? payload : settingsRef.current.defaultCodeLang))
@@ -1106,7 +1360,7 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
         const tempDoc = markoraSchema.nodes.doc.create(null, [tableNode])
         const md = serializeDocToMarkdown(tempDoc, getSerializeOptions()).trim()
         void window.markoraApi.system.copyToClipboard({ text: md })
-        onToast(settingsRef.current.locale === 'zh-CN' ? '已复制 Markdown 表格' : 'Copied Markdown Table')
+        onToastRef.current(settingsRef.current.locale === 'zh-CN' ? '已复制 Markdown 表格' : 'Copied Markdown Table')
         return true
       }
       case 'table:delete':
@@ -1197,6 +1451,8 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
     if (!containerEl) return
     const editorEntries = SHORTCUT_CATALOG.filter((entry) => entry.scope === 'editor')
     const codeSafeCommands = new Set([
+      'edit:undo',
+      'edit:redo',
       'edit:select-all',
       'edit:select-line',
       'edit:select-word',
@@ -1207,6 +1463,7 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
     const alwaysConsumeInPm = new Set(['edit:undo', 'edit:redo', 'edit:move-up', 'edit:move-down'])
 
     const onEditorKeyDown = (e: KeyboardEvent): void => {
+      if (e.isComposing || e.keyCode === 229) return
       if (readonlyRef.current) return
       const target = e.target as HTMLElement | null
       if (target?.closest('input, textarea, select, [data-shortcut-recorder="true"]')) return
@@ -1236,13 +1493,16 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
   useImperativeHandle(ref, () => ({
     loadMarkdown(markdown: string) {
       latestMarkdownRef.current = markdown
+      tabSnapshotsRef.current.delete(mountedDocIdRef.current)
       if (sourceHandleRef.current) {
         sourceHandleRef.current.setValue(markdown)
       }
       const view = pmViewRef.current
       if (view) {
         const nextDoc = parseWithSettings(markdown)
-        const tr = view.state.tr.replaceWith(0, view.state.doc.content.size, nextDoc.content)
+        const tr = view.state.tr
+          .replaceWith(0, view.state.doc.content.size, nextDoc.content)
+          .setMeta(EPHEMERAL_NO_DIRTY_META, true)
         view.dispatch(tr)
       }
     },
@@ -1251,13 +1511,45 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
       if (pmViewRef.current) return serializeCurrent(pmViewRef.current)
       return latestMarkdownRef.current
     },
+    getSelectedText() {
+      if (sourceHandleRef.current) return sourceHandleRef.current.getSelectedText()
+      const view = pmViewRef.current
+      if (!view || view.state.selection.empty) return ''
+      const { from, to } = view.state.selection
+      return view.state.doc.textBetween(from, to, ' ')
+    },
     getRenderedHtml() {
+      // When exporting while in Source Mode, serialize from the live Source buffer instead of hidden stale #write
+      if (sourceHandleRef.current) {
+        const md = sourceHandleRef.current.getValue()
+        const doc = parseWithSettings(md)
+        const container = document.createElement('div')
+        container.appendChild(DOMSerializer.fromSchema(markoraSchema).serializeFragment(doc.content))
+        return container.innerHTML
+      }
       const el = pmMountRef.current?.querySelector('.ProseMirror')
       if (!el) return ''
       const clone = el.cloneNode(true) as HTMLElement
+      // Replace live CodeMirror editors inside fenced code blocks with clean semantic <pre><code>
+      const codeFences = Array.from(clone.querySelectorAll<HTMLElement>('.md-fences'))
+      const view = pmViewRef.current
+      if (view && codeFences.length > 0) {
+        const docCodes: Array<{ lang: string; text: string }> = []
+        view.state.doc.descendants((node) => {
+          if (node.type === markoraSchema.nodes.code_block) {
+            docCodes.push({ lang: String(node.attrs.language || ''), text: node.textContent })
+          }
+        })
+        codeFences.forEach((fence, idx) => {
+          const entry = docCodes[idx]
+          if (!entry) return
+          const langAttr = entry.lang ? ` class="language-${escapeHtmlBasic(entry.lang)}"` : ''
+          fence.innerHTML = `<pre><code${langAttr}>${escapeHtmlBasic(entry.text)}</code></pre>`
+        })
+      }
       clone
         .querySelectorAll(
-          '.md-meta, .md-image-toolbar, .md-image-md-syntax, .md-image-md-bar, .md-image-src-bar, .md-image-gui-panel, .md-fences-lang-bar, .md-rawblock-panel'
+          '.md-meta, .md-image-toolbar, .md-image-md-syntax, .md-image-md-bar, .md-image-src-bar, .md-image-gui-panel, .md-fences-lang-bar, .md-rawblock-panel, .markora-wysiwyg-caret, .table-floating-toolbar'
         )
         .forEach((n) => n.remove())
       return clone.innerHTML
@@ -1295,6 +1587,12 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
       executeEditorCommand(command, payload)
     },
     jumpToPos(pos: number) {
+      if (sourceHandleRef.current && pmViewRef.current) {
+        const cursor = mapProseMirrorPosToSourceCursor(pmViewRef.current.state.doc, pos, getSerializeOptions())
+        sourceHandleRef.current.setCursor(cursor)
+        sourceHandleRef.current.focus()
+        return
+      }
       if (pmViewRef.current) jumpToDocPos(pmViewRef.current, pos)
     },
     jumpToLine(line: number) {
@@ -1302,25 +1600,43 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
         const cm = sourceHandleRef.current.view
         const ln = Math.max(1, Math.min(line, cm.state.doc.lines))
         const pos = cm.state.doc.line(ln).from
-        cm.dispatch({ selection: { anchor: pos }, scrollIntoView: true })
+        cm.dispatch({ selection: { anchor: pos }, effects: undefined, scrollIntoView: true })
         cm.focus()
       } else if (pmViewRef.current) {
-        // Approximate block jump in WYSIWYG mode
         const view = pmViewRef.current
-        const totalSize = view.state.doc.content.size
-        const approxPos = Math.max(1, Math.min(totalSize - 1, Math.floor((line / Math.max(1, latestMarkdownRef.current.split('\n').length)) * totalSize)))
-        jumpToDocPos(view, approxPos)
+        const md = latestMarkdownRef.current
+        const parsed = parseMarkdownToDocWithLineMap(md, getParseOptions())
+        const mappedPos = mapSourceCursorToProseMirrorPos(parsed.doc, parsed.spans, md, { line, col: 0 })
+        jumpToDocPos(view, Math.max(1, Math.min(mappedPos, view.state.doc.content.size)))
       }
     },
+    disposeTabState(tabId: string) {
+      tabSnapshotsRef.current.delete(tabId)
+    },
     updateSearch(params) {
+      if (sourceHandleRef.current) {
+        return sourceHandleRef.current.updateSearch(params)
+      }
       const view = pmViewRef.current
       if (!view) return { total: 0, current: 0 }
+      setAllCodeBlockSearchHighlights(
+        params.query
+          ? {
+              query: params.query,
+              caseSensitive: params.caseSensitive,
+              wholeWord: params.wholeWord,
+              useRegexp: params.useRegexp
+            }
+          : null
+      )
       const cur = searchPluginKey.getState(view.state)
       const prevLen = cur?.matches.length || 0
       const nextIdx =
         params.step !== undefined && prevLen > 0
           ? ((cur?.activeIndex || 0) + params.step + prevLen) % prevLen
-          : 0
+          : params.preserveIndex
+            ? cur?.activeIndex || 0
+            : 0
       view.dispatch(
         view.state.tr.setMeta(searchPluginKey, {
           query: params.query,
@@ -1340,8 +1656,11 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
       return { total: 0, current: 0 }
     },
     replaceSearchMatch(replacement: string, all: boolean) {
+      if (sourceHandleRef.current) {
+        return sourceHandleRef.current.replaceSearchMatch(replacement, all)
+      }
       const view = pmViewRef.current
-      if (!view) return 0
+      if (!view || readonlyRef.current) return 0
       const st = searchPluginKey.getState(view.state)
       if (!st || st.matches.length === 0) return 0
       if (all) {
@@ -1359,6 +1678,11 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
       return 1
     },
     clearSearch() {
+      setAllCodeBlockSearchHighlights(null)
+      if (sourceHandleRef.current) {
+        sourceHandleRef.current.clearSearch()
+        return
+      }
       const view = pmViewRef.current
       if (!view) return
       view.dispatch(view.state.tr.setMeta(searchPluginKey, { query: '', activeIndex: 0 }))
@@ -1395,11 +1719,66 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
       target === pmDom
     if (!isEmptyCanvasTarget) return
 
+    const firstChildEl = pmDom.firstElementChild as HTMLElement | null
     const lastChildEl = pmDom.lastElementChild as HTMLElement | null
-    if (!lastChildEl) return
+    if (!firstChildEl || !lastChildEl) return
+    const firstRect = firstChildEl.getBoundingClientRect()
     const lastRect = lastChildEl.getBoundingClientRect()
-    // Only act when clicking strictly below the bottom edge of the last block
-    if (e.clientY <= lastRect.bottom) return
+
+    // 1. Clicking canvas whitespace strictly ABOVE a leading non-text block inserts a paragraph at the top
+    if (e.clientY < firstRect.top) {
+      const firstNode = view.state.doc.firstChild
+      if (firstNode && !firstNode.isTextblock) {
+        e.preventDefault()
+        e.stopPropagation()
+        collapseAllOpenImagePanels()
+        const insertPos = firstNode.type === markoraSchema.nodes.yaml_front_matter ? firstNode.nodeSize : 0
+        const tr = view.state.tr.insert(insertPos, markoraSchema.nodes.paragraph.create())
+        tr.setSelection(TextSelection.create(tr.doc, insertPos + 1))
+        view.dispatch(tr.scrollIntoView())
+        view.focus()
+      }
+      return
+    }
+
+    // 2. Clicking outer left/right margins vertically within the document:
+    //    First snap cleanly beside any image on the same horizontal band; otherwise ONLY handle
+    //    clicks strictly outside ProseMirror's horizontal bounds so `createLineGapClickPlugin` owns
+    //    vertical inter-line gaps between text paragraphs (preserving horizontal column & drag deadzone!).
+    if (e.clientY <= lastRect.bottom) {
+      if (tryPlaceCaretBesideImageAtPoint(view, e.clientX, e.clientY, true)) {
+        e.preventDefault()
+        e.stopPropagation()
+        return
+      }
+      const pmRect = pmDom.getBoundingClientRect()
+      if (e.clientX >= pmRect.left && e.clientX <= pmRect.right) {
+        return
+      }
+      const projectedX = e.clientX < pmRect.left ? pmRect.left + 8 : pmRect.right - 8
+      let hit = view.posAtCoords({ left: projectedX, top: e.clientY })
+      if (!hit) {
+        const rects = Array.from(pmDom.querySelectorAll<HTMLElement>('p, h1, h2, h3, h4, h5, h6'))
+          .filter((el) => !el.closest('.cm-editor, .md-rawblock, .md-meta-block, .md-image, table, td, th'))
+          .map((el) => {
+            const r = el.getBoundingClientRect()
+            return { left: r.left, right: r.right, top: r.top, bottom: r.bottom }
+          })
+        const nearest = findNearestTextblockRectForGapClick(projectedX, e.clientY, rects)
+        if (nearest) {
+          const midY = (nearest.rect.top + nearest.rect.bottom) / 2
+          hit = view.posAtCoords({ left: Math.max(nearest.rect.left + 1, Math.min(nearest.rect.right - 1, projectedX)), top: midY })
+        }
+      }
+      if (hit) {
+        e.preventDefault()
+        e.stopPropagation()
+        collapseAllOpenImagePanels()
+        view.dispatch(view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(hit.pos))).scrollIntoView())
+        view.focus()
+      }
+      return
+    }
 
     e.preventDefault()
     e.stopPropagation()

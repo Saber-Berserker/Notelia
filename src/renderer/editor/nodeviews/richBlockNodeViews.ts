@@ -82,6 +82,7 @@ export class MathBlockNodeView implements NodeView {
     this.previewEl = document.createElement('div')
     this.previewEl.className = 'md-mathjax-preview'
     this.previewEl.addEventListener('click', (e) => {
+      if (!this.view.editable) return
       e.preventDefault()
       e.stopPropagation()
       this.setEditing(true)
@@ -102,6 +103,7 @@ export class MathBlockNodeView implements NodeView {
   }
 
   private setEditing(flag: boolean): void {
+    if (flag && !this.view.editable) return
     this.editing = flag
     this.panelEl.style.display = flag ? 'block' : 'none'
     if (flag) {
@@ -189,6 +191,7 @@ export class InlineMathNodeView implements NodeView {
 
     this.renderSpan = document.createElement('span')
     this.renderSpan.addEventListener('click', (e) => {
+      if (!this.view.editable) return
       e.preventDefault()
       e.stopPropagation()
       setPendingInlineMathEntryEdge('select')
@@ -295,6 +298,7 @@ export class InlineMathNodeView implements NodeView {
   }
 
   private setEditing(flag: boolean): void {
+    if (flag && !this.view.editable) return
     this.editing = flag
     this.renderSpan.style.display = flag ? 'none' : 'inline'
     this.editBox.style.display = flag ? 'inline-flex' : 'none'
@@ -463,9 +467,25 @@ export class DiagramBlockNodeView implements NodeView {
     this.previewEl = document.createElement('div')
     this.previewEl.className = 'md-diagram-panel-preview'
     this.previewEl.addEventListener('click', (e) => {
+      if (!this.view.editable) return
       e.preventDefault()
       e.stopPropagation()
-      this.setEditing(!this.editing)
+      const next = !this.editing
+      this.setEditing(next)
+      if (next) {
+        const pos = this.getPos()
+        if (pos !== undefined) {
+          this.view.dispatch(this.view.state.tr.setSelection(NodeSelection.create(this.view.state.doc, pos)))
+        }
+      }
+    })
+
+    this.dom.addEventListener('focusout', () => {
+      window.setTimeout(() => {
+        if (!this.dom.contains(document.activeElement)) {
+          this.setEditing(false)
+        }
+      }, 0)
     })
 
     this.errorEl = document.createElement('div')
@@ -483,6 +503,7 @@ export class DiagramBlockNodeView implements NodeView {
   }
 
   private setEditing(flag: boolean): void {
+    if (flag && !this.view.editable) return
     this.editing = flag
     this.panelEl.style.display = flag ? 'block' : 'none'
     if (flag) {
@@ -567,9 +588,11 @@ export class YamlFrontMatterNodeView implements NodeView {
     this.textarea = document.createElement('textarea')
     this.textarea.value = String(node.attrs.content || '')
     this.textarea.placeholder = 'title: My Document\ntypora-copy-images-to: ./assets'
+    this.textarea.readOnly = !view.editable
     this.autoResize()
 
     this.textarea.addEventListener('input', () => {
+      if (!this.view.editable) return
       this.autoResize()
       const pos = this.getPos()
       if (pos !== undefined) {
@@ -590,6 +613,7 @@ export class YamlFrontMatterNodeView implements NodeView {
   update(node: PMNode): boolean {
     if (node.type !== this.node.type) return false
     this.node = node
+    this.textarea.readOnly = !this.view.editable
     const val = String(node.attrs.content || '')
     if (this.textarea.value !== val) {
       this.textarea.value = val
@@ -662,12 +686,32 @@ export class HtmlBlockNodeView implements NodeView {
 
     this.previewEl = document.createElement('div')
     this.previewEl.style.cursor = 'pointer'
-    this.previewEl.addEventListener('dblclick', () => this.setEditing(true))
+    this.previewEl.addEventListener('dblclick', () => {
+      if (!this.view.editable) return
+      this.setEditing(true)
+      const pos = this.getPos()
+      if (pos !== undefined) {
+        this.view.dispatch(this.view.state.tr.setSelection(NodeSelection.create(this.view.state.doc, pos)))
+      }
+    })
     this.previewEl.addEventListener('click', (e) => {
+      if (!this.view.editable) return
       if (e.ctrlKey || e.metaKey) {
         e.preventDefault()
         this.setEditing(true)
+        const pos = this.getPos()
+        if (pos !== undefined) {
+          this.view.dispatch(this.view.state.tr.setSelection(NodeSelection.create(this.view.state.doc, pos)))
+        }
       }
+    })
+
+    this.dom.addEventListener('focusout', () => {
+      window.setTimeout(() => {
+        if (!this.dom.contains(document.activeElement)) {
+          this.setEditing(false)
+        }
+      }, 0)
     })
 
     this.dom.appendChild(this.panelEl)
@@ -676,6 +720,7 @@ export class HtmlBlockNodeView implements NodeView {
   }
 
   private setEditing(flag: boolean): void {
+    if (flag && !this.view.editable) return
     this.editing = flag
     this.panelEl.style.display = flag ? 'block' : 'none'
     if (flag) setTimeout(() => this.textarea.focus(), 0)
@@ -801,7 +846,12 @@ export class TaskItemNodeView implements NodeView {
     this.checkbox = document.createElement('input')
     this.checkbox.type = 'checkbox'
     this.checkbox.checked = Boolean(node.attrs.checked)
+    this.checkbox.disabled = !view.editable
     this.checkbox.addEventListener('change', () => {
+      if (!this.view.editable) {
+        this.checkbox.checked = Boolean(this.node.attrs.checked)
+        return
+      }
       const pos = this.getPos()
       if (pos === undefined) return
       const checked = this.checkbox.checked
@@ -819,6 +869,7 @@ export class TaskItemNodeView implements NodeView {
     this.node = node
     const checked = Boolean(node.attrs.checked)
     this.checkbox.checked = checked
+    this.checkbox.disabled = !this.view.editable
     this.dom.className = `md-task-list-item${checked ? ' task-list-done' : ''}`
     this.dom.setAttribute('data-checked', checked ? 'true' : 'false')
     return true
@@ -943,6 +994,29 @@ export function collapseAllOpenImagePanels(): boolean {
 }
 
 /**
+ * Pure helper classifying horizontal pointer position relative to an image's visual box.
+ * Uses a generous left/right edge hit zone (~18-28px or 16% of width, while preserving a safe center target)
+ * so clicking near either side of an image reliably places the text caret instead of opening the edit panel.
+ */
+export function classifyImageHorizontalClick(
+  clientX: number,
+  rect: { left: number; right: number; width: number }
+): 'before' | 'after' | 'center' {
+  if (rect.width <= 0) return 'center'
+  if (clientX < rect.left) return 'before'
+  if (clientX > rect.right) return 'after'
+  let edge = rect.width >= 48 ? Math.min(28, Math.max(18, Math.floor(rect.width * 0.16))) : Math.floor(rect.width * 0.2)
+  if (rect.width > 24) {
+    edge = Math.min(edge, Math.floor((rect.width - Math.max(20, Math.floor(rect.width * 0.35))) / 2))
+  } else {
+    edge = 0
+  }
+  if (edge > 0 && clientX <= rect.left + edge) return 'before'
+  if (edge > 0 && clientX >= rect.right - edge) return 'after'
+  return 'center'
+}
+
+/**
  * Image NodeView (.md-image) — resolves relative / typora-root-url paths, alignment (left/center/right),
  * top directly-editable Markdown `![alt](src)` ribbon, bottom unit-divided graphical inspector panel
  * (alignment, zoom, storage syntax, upload, alt fallback text, image path + file browser),
@@ -1004,9 +1078,25 @@ export class ImageNodeView implements NodeView {
       }, 0)
     })
 
-    // Symmetric left & right edge clicking places unobstructed text caret BEFORE or AFTER the image
+    // Hover cursor cue: show I-beam text cursor across generous left/right edge strips and pointer on center
+    this.dom.addEventListener('mousemove', (e) => {
+      const target = e.target as HTMLElement | null
+      if (target && (target.closest('.md-image-md-bar') || target.closest('.md-image-gui-panel'))) {
+        this.dom.classList.remove('md-image-edge-hover')
+        return
+      }
+      const visualEl = this.broken ? this.errorEl : this.imgEl
+      const rect = visualEl.getBoundingClientRect()
+      const side = classifyImageHorizontalClick(e.clientX, rect)
+      this.dom.classList.toggle('md-image-edge-hover', side !== 'center')
+    })
+    this.dom.addEventListener('mouseleave', () => {
+      this.dom.classList.remove('md-image-edge-hover')
+    })
+
+    // Symmetric generous left & right edge clicking places unobstructed text caret BEFORE or AFTER the image
     this.dom.addEventListener('mousedown', (e) => {
-      if (e.button !== 0) return
+      if (e.button !== 0 || !this.view.editable) return
       const target = e.target as HTMLElement | null
       if (target && (target.closest('.md-image-md-bar') || target.closest('.md-image-gui-panel'))) {
         return
@@ -1015,30 +1105,16 @@ export class ImageNodeView implements NodeView {
       if (pos === undefined) return
       const visualEl = this.broken ? this.errorEl : this.imgEl
       const rect = visualEl.getBoundingClientRect()
-      if (rect.width > 0) {
-        const edge = rect.width >= 36 ? Math.min(12, Math.floor(rect.width * 0.15)) : 0
-        // Click strictly to the left of the visual image (or within leftmost edge) -> caret BEFORE image
-        if (e.clientX < rect.left || (edge > 0 && e.clientX <= rect.left + edge)) {
-          e.preventDefault()
-          e.stopPropagation()
-          collapseAllOpenImagePanels()
-          this.view.focus()
-          this.view.dispatch(
-            this.view.state.tr.setSelection(TextSelection.create(this.view.state.doc, pos)).scrollIntoView()
-          )
-          return
-        }
-        // Click strictly to the right of the visual image (or within rightmost edge) -> caret AFTER image
-        if (e.clientX > rect.right || (edge > 0 && e.clientX >= rect.right - edge)) {
-          e.preventDefault()
-          e.stopPropagation()
-          collapseAllOpenImagePanels()
-          this.view.focus()
-          this.view.dispatch(
-            this.view.state.tr.setSelection(TextSelection.create(this.view.state.doc, pos + 1)).scrollIntoView()
-          )
-          return
-        }
+      const side = classifyImageHorizontalClick(e.clientX, rect)
+      if (side === 'before' || side === 'after') {
+        e.preventDefault()
+        e.stopPropagation()
+        collapseAllOpenImagePanels()
+        this.view.focus()
+        const targetPos = side === 'before' ? pos : Math.min(this.view.state.doc.content.size, pos + 1)
+        this.view.dispatch(
+          this.view.state.tr.setSelection(TextSelection.create(this.view.state.doc, targetPos)).scrollIntoView()
+        )
       }
     })
 
@@ -1362,6 +1438,7 @@ export class ImageNodeView implements NodeView {
   }
 
   private setPanelVisible(visible: boolean): void {
+    if (visible && !this.view.editable) visible = false
     const changed = this.panelVisible !== visible
     this.panelVisible = visible
     this.dom.classList.toggle('md-image-selected', visible)
@@ -1570,6 +1647,7 @@ export class ImageNodeView implements NodeView {
   }
 
   private updateAttrs(patch: Record<string, unknown>, preserveNodeSelection = true): void {
+    if (!this.view.editable) return
     const pos = this.getPos()
     if (pos === undefined) return
     const tr = this.view.state.tr.setNodeMarkup(pos, undefined, { ...this.node.attrs, ...patch })
@@ -1625,6 +1703,7 @@ export class ImageNodeView implements NodeView {
   }
 
   selectNode(): void {
+    if (!this.view.editable) return
     this.selected = true
     this.setPanelVisible(true)
   }

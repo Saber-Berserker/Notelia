@@ -15,13 +15,29 @@ export const InsertTableDialog: React.FC<{
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="markora-dialog" onClick={(e) => e.stopPropagation()} data-testid="insert-table-dialog">
+      <div
+        className="markora-dialog"
+        onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return
+          if (e.key === 'Escape') {
+            e.preventDefault()
+            onClose()
+          } else if (e.key === 'Enter') {
+            e.preventDefault()
+            onConfirm(rows, cols)
+            onClose()
+          }
+        }}
+        data-testid="insert-table-dialog"
+      >
         <div className="markora-dialog-header">{t(locale, 'table.insertTitle')}</div>
         <div className="markora-dialog-body" style={{ display: 'flex', gap: 16 }}>
           <label style={{ flex: 1 }}>
             <div style={{ marginBottom: 6 }}>{t(locale, 'table.cols')}</div>
             <input
               type="number"
+              autoFocus
               min={1}
               max={16}
               value={cols}
@@ -88,6 +104,7 @@ export const TextPromptDialog: React.FC<{
             placeholder={placeholder}
             onChange={(e) => setValue(e.target.value)}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return
               if (e.key === 'Enter' && value.trim()) {
                 onConfirm(value.trim())
                 onClose()
@@ -130,6 +147,15 @@ export const DraftRecoveryDialog: React.FC<{
   onDiscardAll: () => void
   onClose: () => void
 }> = ({ drafts, locale, onRecover, onDiscardAll, onClose }) => {
+  React.useEffect(() => {
+    if (drafts.length === 0) return
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [drafts.length, onClose])
+
   if (drafts.length === 0) return null
 
   return (

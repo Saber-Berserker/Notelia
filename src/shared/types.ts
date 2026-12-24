@@ -398,6 +398,7 @@ export interface MarkoraApi {
     openPreferencesWindow(section?: string): Promise<void>
     toggleDevTools(): Promise<void>
     setTitle(title: string): Promise<void>
+    setSpellCheckLang?(lang: string): Promise<boolean>
     onStateChanged(cb: (state: { isMaximized: boolean; isFullScreen: boolean; systemDarkMode: boolean }) => void): () => void
     onMenuCommand(cb: (command: string, payload?: unknown) => void): () => void
     onOpenFileRequest(cb: (filePath: string) => void): () => void

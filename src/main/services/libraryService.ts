@@ -137,6 +137,30 @@ async function readSummarySnippetAsync(filePath: string): Promise<string> {
   }
 }
 
+const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i
+const ILLEGAL_FILENAME_CHARS_RE = /[<>:"/\\|?*\x00-\x1f]/
+
+/**
+ * Validates user-supplied file or folder names against path traversal and Windows reserved/illegal characters.
+ */
+export function validateFileSystemName(rawName: string): { ok: boolean; error?: string } {
+  const name = rawName.trim()
+  if (!name) return { ok: false, error: 'Name cannot be empty' }
+  if (name === '.' || name === '..' || name.includes('..')) {
+    return { ok: false, error: 'Invalid name: path traversal is not allowed' }
+  }
+  if (ILLEGAL_FILENAME_CHARS_RE.test(name)) {
+    return { ok: false, error: 'Invalid characters in name (< > : " / \\ | ? *)' }
+  }
+  if (WINDOWS_RESERVED_NAME_RE.test(name)) {
+    return { ok: false, error: `Reserved system name is not allowed: ${name}` }
+  }
+  if (/[. ]$/.test(name)) {
+    return { ok: false, error: 'Name cannot end with a space or dot' }
+  }
+  return { ok: true }
+}
+
 export class LibraryService {
   private readonly watchers = new Map<number, { watcher: FSWatcher; timer: ReturnType<typeof setTimeout> | null }>()
 
@@ -463,8 +487,14 @@ export class LibraryService {
 
   createFile(dirPath: string, fileName: string, defaultExt = '.md'): { ok: boolean; filePath?: string; error?: string } {
     try {
-      const cleanName = path.extname(fileName) ? fileName : `${fileName}${defaultExt}`
-      const target = path.join(dirPath, cleanName)
+      const check = validateFileSystemName(fileName)
+      if (!check.ok) return { ok: false, error: check.error }
+      const trimmed = fileName.trim()
+      const cleanName = path.extname(trimmed) ? trimmed : `${trimmed}${defaultExt}`
+      const target = path.resolve(dirPath, cleanName)
+      if (path.dirname(target) !== path.resolve(dirPath)) {
+        return { ok: false, error: 'Invalid target path' }
+      }
       if (fs.existsSync(target)) {
         return { ok: false, error: 'File with the same name already exists at target path' }
       }
@@ -478,7 +508,12 @@ export class LibraryService {
 
   createFolder(dirPath: string, folderName: string): { ok: boolean; folderPath?: string; error?: string } {
     try {
-      const target = path.join(dirPath, folderName)
+      const check = validateFileSystemName(folderName)
+      if (!check.ok) return { ok: false, error: check.error }
+      const target = path.resolve(dirPath, folderName.trim())
+      if (path.dirname(target) !== path.resolve(dirPath)) {
+        return { ok: false, error: 'Invalid target path' }
+      }
       if (fs.existsSync(target)) {
         return { ok: false, error: 'Folder with the same name already exists at target path' }
       }
@@ -491,7 +526,13 @@ export class LibraryService {
 
   renameItem(oldPath: string, newName: string): { ok: boolean; newPath?: string; error?: string } {
     try {
-      const newPath = path.join(path.dirname(oldPath), newName)
+      const check = validateFileSystemName(newName)
+      if (!check.ok) return { ok: false, error: check.error }
+      const parentDir = path.resolve(path.dirname(oldPath))
+      const newPath = path.resolve(parentDir, newName.trim())
+      if (path.dirname(newPath) !== parentDir) {
+        return { ok: false, error: 'Invalid target path' }
+      }
       if (oldPath !== newPath && fs.existsSync(newPath)) {
         return { ok: false, error: 'Target already exists' }
       }

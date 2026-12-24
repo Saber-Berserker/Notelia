@@ -42,7 +42,9 @@ import {
   handleHeadingStartBackspaceCommand,
   handleRawLinkCommitOnEnterCommand,
   looksLikeMarkdownText,
-  pasteMarkdownPlainText
+  parseTsvTableData,
+  pasteMarkdownPlainText,
+  pasteTsvIntoEditor
 } from '@renderer/editor/plugins/editorErgonomics'
 import {
   clearAllInlineFormat,
@@ -66,6 +68,7 @@ import {
   setHeading,
   setTableColumnAlignToggle,
   smartToggleInlineMark,
+  tableCommands,
   toggleBulletList,
   toggleOrderedList
 } from '@renderer/editor/commands'
@@ -92,6 +95,7 @@ import {
   normalizeCursorViewportOffsetY
 } from '@renderer/editor/markdown/sourceCursorSync'
 import {
+  classifyImageHorizontalClick,
   formatHtmlImageSyntax,
   formatMarkdownImageSyntax,
   parseHtmlImageSyntax,
@@ -1812,5 +1816,127 @@ describe('Round 18 Typora Table Auto-Complete, Resize, Alignment Toggle & Drag R
     expect(afterColSwap.child(0).child(1).attrs.align).toBe('right')
     expect(afterColSwap.child(1).child(0).textContent).toBe('Column 2')
     expect(afterColSwap.child(1).child(1).textContent).toBe('Column 1')
+  })
+
+  it('Round 19: classifies generous image edge hit strips, wraps spaced image paths, retains caret on moveTableCol, separates partial table copy, and parses Excel TSV paste', () => {
+    // 1. classifyImageHorizontalClick: generous 18-28px edge hit zones with safe center target
+    const wideRect = { left: 100, right: 500, width: 400 } // edge = 28px
+    expect(classifyImageHorizontalClick(50, wideRect)).toBe('before')
+    expect(classifyImageHorizontalClick(100, wideRect)).toBe('before')
+    expect(classifyImageHorizontalClick(124, wideRect)).toBe('before')
+    expect(classifyImageHorizontalClick(300, wideRect)).toBe('center')
+    expect(classifyImageHorizontalClick(475, wideRect)).toBe('after')
+    expect(classifyImageHorizontalClick(500, wideRect)).toBe('after')
+    expect(classifyImageHorizontalClick(560, wideRect)).toBe('after')
+
+    // Small image still keeps a clickable center
+    const tinyRect = { left: 10, right: 50, width: 40 }
+    expect(classifyImageHorizontalClick(30, tinyRect)).toBe('center')
+    expect(classifyImageHorizontalClick(5, tinyRect)).toBe('before')
+    expect(classifyImageHorizontalClick(55, tinyRect)).toBe('after')
+
+    // 2. Spaced local image path wraps in <...> and round-trips losslessly
+    const spacedMd = '![shot](<assets/Screenshot 2026-01-01.png>)'
+    const parsedSpaced = parseMarkdownToDoc(spacedMd)
+    const imgNode = parsedSpaced.firstChild?.firstChild
+    expect(imgNode?.type.name).toBe('image')
+    expect(imgNode?.attrs.src).toBe('assets/Screenshot 2026-01-01.png')
+    const reserialized = serializeDocToMarkdown(parsedSpaced)
+    expect(reserialized).toBe(spacedMd)
+
+    // 3. moveTableCol retains caret inside the moved column
+    const tblDoc = parseMarkdownToDoc('| A | B |\n| - | - |\n| 1 | 2 |\n')
+    let st = createTestState(tblDoc)
+    // Put caret inside Row 1 Col 0 (`1`)
+    const row0Size = tblDoc.firstChild!.child(0).nodeSize
+    st = st.apply(st.tr.setSelection(TextSelection.create(st.doc, 1 + row0Size + 3)))
+    expect(st.selection.$from.parent.textContent).toBe('1')
+    expect(tableCommands.moveTableCol(1)(st, (tr) => (st = st.apply(tr)))).toBe(true)
+    expect(st.selection.$from.parent.textContent).toBe('1')
+    expect(st.doc.firstChild!.child(1).child(1).textContent).toBe('1')
+
+    // 4. Partial table sliceToPlainText joins cells with \t and rows with \n instead of gluing
+    const rowNode = tblDoc.firstChild!.child(0)
+    const sliceText = sliceToPlainText(tblDoc.slice(1, 1 + rowNode.nodeSize))
+    expect(sliceText).toContain('\t')
+    expect(sliceText).not.toBe('AB')
+
+    // 5. Excel/WPS TSV parsing & paste (outside creates table, inside expands table)
+    expect(parseTsvTableData('just single line\twith tab', false)).toBeNull()
+    const tsv = parseTsvTableData('Name\tScore\nAlice\t95\nBob\t88\n', false)
+    expect(tsv).toEqual([
+      ['Name', 'Score'],
+      ['Alice', '95'],
+      ['Bob', '88']
+    ])
+    let outsideState = createTestState(markoraSchema.nodes.doc.create(null, [markoraSchema.nodes.paragraph.create()]))
+    const fakeView = {
+      get state() {
+        return outsideState
+      },
+      dispatch(tr: Parameters<typeof outsideState.apply>[0]) {
+        outsideState = outsideState.apply(tr)
+      }
+    } as unknown as Parameters<typeof pasteTsvIntoEditor>[0]
+    expect(pasteTsvIntoEditor(fakeView, tsv!)).toBe(true)
+    expect(outsideState.doc.firstChild?.type.name).toBe('table')
+    expect(outsideState.doc.firstChild?.childCount).toBe(3)
+    expect(outsideState.doc.firstChild?.child(1).child(0).textContent).toBe('Alice')
+    expect(outsideState.doc.firstChild?.child(2).child(1).textContent).toBe('88')
+
+    // Inside existing 2x2 table, pasting a 2x3 TSV grid expands table to 3x3!
+    let insideState = createTestState(parseMarkdownToDoc('| H1 | H2 |\n| - | - |\n| C1 | C2 |\n'))
+    insideState = insideState.apply(insideState.tr.setSelection(TextSelection.create(insideState.doc, 1 + insideState.doc.firstChild!.child(0).nodeSize + 3)))
+    const fakeTableView = {
+      get state() {
+        return insideState
+      },
+      dispatch(tr: Parameters<typeof insideState.apply>[0]) {
+        insideState = insideState.apply(tr)
+      }
+    } as unknown as Parameters<typeof pasteTsvIntoEditor>[0]
+    const expandTsv = parseTsvTableData('X1\tX2\tX3\nY1\tY2\tY3', true)!
+    expect(pasteTsvIntoEditor(fakeTableView, expandTsv)).toBe(true)
+    expect(insideState.doc.firstChild?.childCount).toBe(3)
+    expect(insideState.doc.firstChild?.child(0).childCount).toBe(3)
+    expect(insideState.doc.firstChild?.child(2).child(2).textContent).toBe('Y3')
+  })
+
+  it('Round 19: CJK characters before ~ * quotes suppress false inline auto-pairing', () => {
+    const s = { ...DEFAULT_SETTINGS, autoPairBrackets: true, autoPairMarkdown: true, enableSubscript: true }
+    const makePluginState = (text: string) => {
+      const p = markoraSchema.nodes.paragraph.create(null, [markoraSchema.text(text)])
+      const doc = markoraSchema.nodes.doc.create(null, [p])
+      return EditorState.create({
+        doc,
+        selection: TextSelection.create(doc, 1 + text.length),
+        plugins: [createAutoPairPlugin(() => s)]
+      })
+    }
+    const checkInput = (before: string, ch: string): boolean => {
+      const st = makePluginState(before)
+      const plugin = st.plugins[0]
+      let dispatched = false
+      const res = plugin.props.handleTextInput?.call(
+        plugin,
+        {
+          state: st,
+          composing: false,
+          dispatch: () => {
+            dispatched = true
+          }
+        } as unknown as Parameters<NonNullable<typeof plugin.props.handleTextInput>>[0],
+        st.selection.from,
+        st.selection.to,
+        ch,
+        () => st.tr
+      )
+      return Boolean(res || dispatched)
+    }
+    expect(checkInput('约', '~')).toBe(false)
+    expect(checkInput('参数', '*')).toBe(false)
+    expect(checkInput('中文', "'")).toBe(false)
+    // ASCII space before `(` still auto-pairs cleanly
+    expect(checkInput('hello ', '(')).toBe(true)
   })
 })

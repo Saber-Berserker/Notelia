@@ -441,28 +441,64 @@ const marks: Record<string, MarkSpec> = {
   },
   strong: {
     inclusive: false,
-    parseDOM: [{ tag: 'strong' }, { tag: 'b' }],
+    parseDOM: [
+      { tag: 'strong' },
+      { tag: 'b' },
+      {
+        style: 'font-weight',
+        getAttrs: (value) => (/^(bold(er)?|[5-9]\d{2})$/i.test(String(value).trim()) ? null : false)
+      }
+    ],
     toDOM() {
       return ['strong', 0]
     }
   },
   em: {
     inclusive: false,
-    parseDOM: [{ tag: 'em' }, { tag: 'i' }],
+    parseDOM: [
+      { tag: 'em' },
+      { tag: 'i' },
+      {
+        style: 'font-style',
+        getAttrs: (value) => (String(value).trim().toLowerCase() === 'italic' ? null : false)
+      }
+    ],
     toDOM() {
       return ['em', 0]
     }
   },
   strike: {
     inclusive: false,
-    parseDOM: [{ tag: 'del' }, { tag: 's' }, { tag: 'strike' }],
+    parseDOM: [
+      { tag: 'del' },
+      { tag: 's' },
+      { tag: 'strike' },
+      {
+        style: 'text-decoration',
+        getAttrs: (value) => (/\bline-through\b/i.test(String(value)) ? null : false)
+      },
+      {
+        style: 'text-decoration-line',
+        getAttrs: (value) => (/\bline-through\b/i.test(String(value)) ? null : false)
+      }
+    ],
     toDOM() {
       return ['del', 0]
     }
   },
   underline: {
     inclusive: false,
-    parseDOM: [{ tag: 'u' }],
+    parseDOM: [
+      { tag: 'u' },
+      {
+        style: 'text-decoration',
+        getAttrs: (value) => (/\bunderline\b/i.test(String(value)) ? null : false)
+      },
+      {
+        style: 'text-decoration-line',
+        getAttrs: (value) => (/\bunderline\b/i.test(String(value)) ? null : false)
+      }
+    ],
     toDOM() {
       return ['u', 0]
     }

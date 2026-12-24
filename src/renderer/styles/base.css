@@ -951,6 +951,56 @@ body.indent-first-line #write p {
 /* Images (.md-image + alignment + symmetric caret guards + top Markdown bar + bottom unit-divided GUI panel) */
 #write p.md-image-paragraph {
   text-align: center;
+  cursor: text;
+}
+
+#write .md-image.md-image-edge-hover,
+#write .md-image.md-image-edge-hover img,
+#write .md-image.md-image-edge-hover .md-img-error {
+  cursor: text !important;
+}
+
+/* ProseMirror GapCursor (between adjacent non-text blocks like table + code block) */
+.ProseMirror-gapcursor {
+  display: none;
+  pointer-events: none;
+  position: relative;
+}
+
+.ProseMirror-gapcursor:after {
+  content: '';
+  display: block;
+  position: absolute;
+  top: -2px;
+  width: 24px;
+  border-top: 2px solid var(--primary-color, #4183c4);
+  animation: ProseMirror-cursor-blink 1.1s steps(2, start) infinite;
+}
+
+@keyframes ProseMirror-cursor-blink {
+  to {
+    visibility: hidden;
+  }
+}
+
+.ProseMirror-focused .ProseMirror-gapcursor {
+  display: block;
+}
+
+/* ProseMirror Table Column Resize Handle */
+.ProseMirror .column-resize-handle {
+  position: absolute;
+  right: -2px;
+  top: 0;
+  bottom: -2px;
+  width: 4px;
+  z-index: 20;
+  background-color: var(--primary-color, #4183c4);
+  pointer-events: none;
+}
+
+.ProseMirror.resize-cursor {
+  cursor: col-resize;
 }
 
 #write p.md-image-paragraph[data-align='left'] {
@@ -1299,14 +1349,16 @@ body.indent-first-line #write p {
   font-size: 12px;
 }
 
-/* Search highlight inside editor */
-#write .search-match-highlight {
-  background: var(--search-select-bg-color);
+/* Search highlight inside editor (including WYSIWYG code blocks and Source Mode) */
+#write .search-match-highlight,
+#typora-source .search-match-highlight {
+  background: var(--search-select-bg-color, #ffe58f);
   color: #111;
   border-radius: 2px;
 }
 
-#write .search-match-active {
+#write .search-match-active,
+#typora-source .search-match-active {
   background: #fa8c16;
   color: #fff;
   border-radius: 2px;

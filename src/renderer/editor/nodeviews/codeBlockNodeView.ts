@@ -2,7 +2,7 @@ import { EditorView as PMView, type NodeView } from 'prosemirror-view'
 import type { Node as PMNode } from 'prosemirror-model'
 import { AllSelection, Selection, TextSelection } from 'prosemirror-state'
 import type { AppSettings } from '@shared/types'
-import type { CodeLangSuggestion, MountedCodeMirrorBlock } from './codeBlockCmRuntime'
+import type { CodeBlockSearchParams, CodeLangSuggestion, MountedCodeMirrorBlock } from './codeBlockCmRuntime'
 
 type CodeBlockRuntimeModule = typeof import('./codeBlockCmRuntime')
 
@@ -31,6 +31,20 @@ const activeCodeViews = new Set<CodeBlockNodeView>()
 export function refreshAllCodeBlockThemes(isDark: boolean, settings?: AppSettings): void {
   for (const view of activeCodeViews) {
     view.syncAppearance(isDark, settings)
+  }
+}
+
+/** Live-reconfigures read-only state across all mounted CodeMirror 6 code blocks. */
+export function refreshAllCodeBlockReadonly(readonly: boolean): void {
+  for (const view of activeCodeViews) {
+    view.setReadonly(readonly)
+  }
+}
+
+/** Syncs WYSIWYG Find highlights into all mounted CodeMirror 6 code blocks. */
+export function setAllCodeBlockSearchHighlights(params: CodeBlockSearchParams | null): void {
+  for (const view of activeCodeViews) {
+    view.setSearchHighlight(params)
   }
 }
 
@@ -69,7 +83,7 @@ export function handleFocusedCodeBlockSelectAll(): boolean {
  * into whichever WYSIWYG CodeMirror 6 code block currently owns keyboard focus.
  */
 export function handleFocusedCodeBlockAction(
-  action: 'move-up' | 'move-down' | 'select-line' | 'select-word' | 'delete-block' | 'indent' | 'outdent'
+  action: 'move-up' | 'move-down' | 'select-line' | 'select-word' | 'delete-block' | 'indent' | 'outdent' | 'undo' | 'redo'
 ): boolean {
   for (const view of activeCodeViews) {
     if (view.handleCodeAction(action)) return true
@@ -331,6 +345,7 @@ export class CodeBlockNodeView implements NodeView {
       initialText: this.node.textContent,
       initialLang: String(this.node.attrs.language || ''),
       isDark: ctx.isDark,
+      readonly: !this.view.editable,
       settings: ctx.settings,
       onDocChange: (nextText) => {
         if (!this.updating) this.forwardChange(nextText)
@@ -357,6 +372,17 @@ export class CodeBlockNodeView implements NodeView {
       this.dom.className = `md-fences${settings.showLineNumbersForFence ? ' md-fences-with-lineno' : ''}`
     }
     this.cmBlock?.syncAppearance(isDark, settings)
+  }
+
+  setReadonly(readonly: boolean): void {
+    if (this.destroyed) return
+    this.langInput.readOnly = readonly
+    this.cmBlock?.setReadonly(readonly)
+  }
+
+  setSearchHighlight(params: CodeBlockSearchParams | null): void {
+    if (this.destroyed) return
+    this.cmBlock?.setSearchHighlight(params)
   }
 
   getFocusedPmPos(): number | null {
@@ -386,7 +412,7 @@ export class CodeBlockNodeView implements NodeView {
   }
 
   handleCodeAction(
-    action: 'move-up' | 'move-down' | 'select-line' | 'select-word' | 'delete-block' | 'indent' | 'outdent'
+    action: 'move-up' | 'move-down' | 'select-line' | 'select-word' | 'delete-block' | 'indent' | 'outdent' | 'undo' | 'redo'
   ): boolean {
     if (this.destroyed || !this.cmBlock || !this.cmBlock.isFocused()) return false
     return this.cmBlock.execAction(action)

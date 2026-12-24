@@ -118,7 +118,7 @@ const BRACKET_PAIRS: Record<string, string> = {
 
 const CLOSING_BRACKETS = new Set([')', ']', '}', '"', "'"])
 
-const WORD_CHAR_RE = /[\w\u00C0-\u024F\u0400-\u04FF]/
+const WORD_CHAR_RE = /[\w\u00C0-\u024F\u0400-\u04FF\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF]/
 const ALLOW_AFTER_RE = /^$|[\s)\]}"'.,;:!?，。；：！？）》】]/
 
 interface InlineDelimRule {
@@ -204,7 +204,7 @@ export function createAutoPairPlugin(getSettings: () => AppSettings): Plugin {
   return new Plugin({
     props: {
       handleTextInput(view, from, to, text) {
-        if (text.length !== 1) return false
+        if (view.composing || text.length !== 1) return false
         const { state } = view
         if (from === to && isCursorStrictlyInsideInlineDelimiter(state)) return false
         const $from = state.doc.resolve(from)
@@ -652,6 +652,7 @@ export function createInlineAutoReparsePlugin(getSettings: () => AppSettings): P
           (tr) =>
             Boolean(tr.getMeta(AUTO_REPARSE_META)) ||
             Boolean(tr.getMeta('history$')) ||
+            Boolean(tr.getMeta('composition')) ||
             Boolean(tr.getMeta('markora-ephemeral-no-dirty')) ||
             tr.getMeta('uiEvent') === 'paste'
         )
@@ -791,4 +792,116 @@ export function createInlineAutoReparsePlugin(getSettings: () => AppSettings): P
       return null
     }
   })
+}
+
+/**
+ * Parses Excel / WPS / spreadsheet TSV (tab-separated values) clipboard plain text into a 2D cell grid.
+ * When pasting OUTSIDE a table, requires at least 2 lines containing tabs to avoid hijacking indented prose.
+ * When pasting INSIDE a table, allows a single multi-column tab-separated row as well.
+ */
+export function parseTsvTableData(plainText: string, insideTable = false): string[][] | null {
+  if (!plainText || !plainText.includes('\t')) return null
+  const normalized = plainText.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+  const rawLines = normalized.split('\n')
+  // Strip single trailing newline emitted by Excel/WPS copy
+  while (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') {
+    rawLines.pop()
+  }
+  if (rawLines.length === 0) return null
+  if (!insideTable && rawLines.length < 2) return null
+
+  const tabLines = rawLines.filter((l) => l.includes('\t'))
+  if (insideTable) {
+    if (tabLines.length === 0) return null
+  } else {
+    // Require majority of lines (and at least 2) to have real tab columns, not leading tab indentation only
+    const realColLines = rawLines.filter((l) => l.trimStart().includes('\t'))
+    if (realColLines.length < 2 || realColLines.length < rawLines.length * 0.7) return null
+  }
+
+  const rows = rawLines.map((line) => line.split('\t').map((c) => c.trim()))
+  const maxCols = rows.reduce((m, r) => Math.max(m, r.length), 0)
+  if (maxCols < 2) return null
+  return rows.map((r) => {
+    const padded = [...r]
+    while (padded.length < maxCols) padded.push('')
+    return padded
+  })
+}
+
+/**
+ * Pastes a 2D grid of TSV cells into ProseMirror:
+ * - Inside a table: fills cells starting from the current (row, col), automatically adding rows/cols if needed.
+ * - Outside a table (and not in a code block): creates a new Markdown table node.
+ */
+export function pasteTsvIntoEditor(view: EditorView, tsvRows: string[][]): boolean {
+  if (tsvRows.length === 0 || tsvRows[0].length === 0) return false
+  const { state } = view
+  const $from = state.selection.$from
+  if ($from.parent.type.spec.code) return false
+
+  let tableDepth = -1
+  let rowDepth = -1
+  for (let d = $from.depth; d > 0; d--) {
+    if ($from.node(d).type === markoraSchema.nodes.table_row && rowDepth < 0) rowDepth = d
+    if ($from.node(d).type === markoraSchema.nodes.table) {
+      tableDepth = d
+      break
+    }
+  }
+
+  const makeCellNode = (isHeader: boolean, text: string) => {
+    const type = isHeader ? markoraSchema.nodes.table_header : markoraSchema.nodes.table_cell
+    const para = markoraSchema.nodes.paragraph.create(null, text ? [markoraSchema.text(text)] : [])
+    return type.create(null, [para])
+  }
+
+  if (tableDepth >= 0 && rowDepth >= 0) {
+    const table = $from.node(tableDepth)
+    const startRow = $from.index(tableDepth)
+    const startCol = $from.index(rowDepth)
+    const existingCols = table.child(0).childCount
+    const totalRows = Math.max(table.childCount, startRow + tsvRows.length)
+    const totalCols = Math.max(existingCols, startCol + tsvRows[0].length)
+
+    const newRows = []
+    for (let r = 0; r < totalRows; r++) {
+      const srcRow = r < table.childCount ? table.child(r) : null
+      const isHeader = r === 0
+      const cells = []
+      for (let c = 0; c < totalCols; c++) {
+        const trRowIdx = r - startRow
+        const trColIdx = c - startCol
+        if (trRowIdx >= 0 && trRowIdx < tsvRows.length && trColIdx >= 0 && trColIdx < tsvRows[0].length) {
+          const val = tsvRows[trRowIdx][trColIdx]
+          const existingAttrs = srcRow && c < srcRow.childCount ? srcRow.child(c).attrs : null
+          const type = isHeader ? markoraSchema.nodes.table_header : markoraSchema.nodes.table_cell
+          const para = markoraSchema.nodes.paragraph.create(null, val ? [markoraSchema.text(val)] : [])
+          cells.push(type.create(existingAttrs, [para]))
+        } else if (srcRow && c < srcRow.childCount) {
+          cells.push(srcRow.child(c))
+        } else {
+          cells.push(makeCellNode(isHeader, ''))
+        }
+      }
+      newRows.push(markoraSchema.nodes.table_row.create(srcRow?.attrs, cells))
+    }
+
+    const newTable = markoraSchema.nodes.table.create(table.attrs, newRows)
+    const tablePos = $from.before(tableDepth)
+    const tr = state.tr.replaceWith(tablePos, tablePos + table.nodeSize, newTable)
+    view.dispatch(tr.scrollIntoView())
+    return true
+  }
+
+  const rowNodes = tsvRows.map((row, rIdx) =>
+    markoraSchema.nodes.table_row.create(
+      null,
+      row.map((val) => makeCellNode(rIdx === 0, val))
+    )
+  )
+  const tableNode = markoraSchema.nodes.table.create(null, rowNodes)
+  const tr = state.tr.replaceSelectionWith(tableNode).scrollIntoView()
+  view.dispatch(tr)
+  return true
 }

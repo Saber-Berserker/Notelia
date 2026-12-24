@@ -1,11 +1,13 @@
-import React, { useState } from 'react'
-import { PanelLeft, Code2, Focus, AlignCenter, BookOpen } from 'lucide-react'
+import React, { useEffect, useRef, useState } from 'react'
+import { PanelLeft, Code2, Focus, AlignCenter, BookOpen, RefreshCw, Lock } from 'lucide-react'
 import { t } from '@shared/i18n'
 import type { AppSettings, WordCountStats } from '@shared/types'
 
 interface FooterBarProps {
   settings: AppSettings
   sourceMode: boolean
+  readonly?: boolean
+  externallyModified?: boolean
   stats: WordCountStats
   encoding: string
   lineEnding: 'lf' | 'crlf'
@@ -16,11 +18,18 @@ interface FooterBarProps {
   onCycleWordCountUnit: () => void
   onToggleLineEnding: () => void
   onChangeSpellLang: (lang: string) => void
+  onChangeEncoding?: (encoding: string) => void
+  onResetZoom?: () => void
+  onReloadExternalChange?: () => void
 }
+
+const DEFAULT_ENCODINGS = ['utf-8', 'gbk', 'gb18030', 'utf-16le', 'big5', 'shift_jis', 'iso-8859-1']
 
 export const FooterBar: React.FC<FooterBarProps> = ({
   settings,
   sourceMode,
+  readonly = false,
+  externallyModified = false,
   stats,
   encoding,
   lineEnding,
@@ -30,11 +39,51 @@ export const FooterBar: React.FC<FooterBarProps> = ({
   onToggleTypewriterMode,
   onCycleWordCountUnit,
   onToggleLineEnding,
-  onChangeSpellLang
+  onChangeSpellLang,
+  onChangeEncoding,
+  onResetZoom,
+  onReloadExternalChange
 }) => {
   const [wordPopoverOpen, setWordPopoverOpen] = useState(false)
   const [spellPopoverOpen, setSpellPopoverOpen] = useState(false)
+  const [encodingPopoverOpen, setEncodingPopoverOpen] = useState(false)
+  const [availableEncodings, setAvailableEncodings] = useState<string[]>(DEFAULT_ENCODINGS)
+  const footerRef = useRef<HTMLElement | null>(null)
   const loc = settings.locale
+  const isZh = loc === 'zh-CN'
+
+  useEffect(() => {
+    if (!wordPopoverOpen && !spellPopoverOpen && !encodingPopoverOpen) return
+    const onDocDown = (e: MouseEvent): void => {
+      if (footerRef.current && !footerRef.current.contains(e.target as Node)) {
+        setWordPopoverOpen(false)
+        setSpellPopoverOpen(false)
+        setEncodingPopoverOpen(false)
+      }
+    }
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        setWordPopoverOpen(false)
+        setSpellPopoverOpen(false)
+        setEncodingPopoverOpen(false)
+      }
+    }
+    window.addEventListener('mousedown', onDocDown)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('mousedown', onDocDown)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [wordPopoverOpen, spellPopoverOpen, encodingPopoverOpen])
+
+  useEffect(() => {
+    if (!encodingPopoverOpen) return
+    void window.markoraApi.document.getAvailableEncodings().then((list) => {
+      if (Array.isArray(list) && list.length > 0) {
+        setAvailableEncodings(list)
+      }
+    })
+  }, [encodingPopoverOpen])
 
   const wordCountLabel = (() => {
     switch (settings.wordCountUnit) {
@@ -49,8 +98,11 @@ export const FooterBar: React.FC<FooterBarProps> = ({
     }
   })()
 
+  const zoomPct = Math.round((settings.zoomFactor || 1) * 100)
+  const showZoomBadge = Math.abs((settings.zoomFactor || 1) - 1) > 0.01
+
   return (
-    <footer className="stopselect ty-footer" data-testid="footer-bar">
+    <footer ref={footerRef} className="stopselect ty-footer" data-testid="footer-bar">
       <div className="footer-left">
         <button
           type="button"
@@ -93,9 +145,78 @@ export const FooterBar: React.FC<FooterBarProps> = ({
       </div>
 
       <div className="footer-right">
-        <button type="button" className="footer-btn" title="Encoding">
-          {encoding.toUpperCase()}
-        </button>
+        {externallyModified && (
+          <button
+            type="button"
+            className="footer-btn"
+            data-testid="footer-external-change-btn"
+            style={{ color: '#d97706', fontWeight: 600 }}
+            title={isZh ? '磁盘文件已被外部修改，点击手动重新加载' : 'File changed on disk — click to reload'}
+            onClick={onReloadExternalChange}
+          >
+            <RefreshCw size={12} />
+            <span>{isZh ? '外部已修改 · 重载' : 'Changed · Reload'}</span>
+          </button>
+        )}
+        {readonly && (
+          <span
+            className="footer-btn"
+            data-testid="footer-readonly-badge"
+            style={{ opacity: 0.85, cursor: 'default' }}
+            title={isZh ? '当前文档处于只读模式' : 'Read-Only Mode'}
+          >
+            <Lock size={12} />
+            <span>{isZh ? '只读' : 'Read-Only'}</span>
+          </span>
+        )}
+        {showZoomBadge && (
+          <button
+            type="button"
+            className="footer-btn"
+            data-testid="footer-zoom-badge"
+            title={isZh ? '点击重置缩放为 100%' : 'Click to reset zoom to 100%'}
+            onClick={onResetZoom}
+          >
+            {zoomPct}%
+          </button>
+        )}
+        <div style={{ position: 'relative' }}>
+          <button
+            type="button"
+            className="footer-btn"
+            data-testid="footer-encoding-btn"
+            title={isZh ? '切换文件编码重新加载' : 'Switch encoding & reload'}
+            onClick={() => {
+              setEncodingPopoverOpen((v) => !v)
+              setSpellPopoverOpen(false)
+              setWordPopoverOpen(false)
+            }}
+          >
+            {encoding.toUpperCase()}
+          </button>
+          {encodingPopoverOpen && (
+            <div id="footer-word-count-info" data-testid="encoding-popover" style={{ right: 0, width: 170, maxHeight: 260, overflowY: 'auto' }}>
+              <div style={{ fontWeight: 600, marginBottom: 6 }}>{isZh ? '文件编码' : 'Encoding'}</div>
+              {availableEncodings.map((enc) => (
+                <div
+                  key={enc}
+                  style={{
+                    padding: '5px 8px',
+                    borderRadius: 4,
+                    cursor: 'pointer',
+                    background: encoding.toLowerCase() === enc.toLowerCase() ? 'var(--active-file-bg-color)' : 'transparent'
+                  }}
+                  onClick={() => {
+                    onChangeEncoding?.(enc)
+                    setEncodingPopoverOpen(false)
+                  }}
+                >
+                  {enc.toUpperCase()}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
         <button type="button" className="footer-btn" title="Line Ending" onClick={onToggleLineEnding}>
           {lineEnding.toUpperCase()}
         </button>
@@ -109,6 +230,7 @@ export const FooterBar: React.FC<FooterBarProps> = ({
             onClick={() => {
               setSpellPopoverOpen((v) => !v)
               setWordPopoverOpen(false)
+              setEncodingPopoverOpen(false)
             }}
           >
             <BookOpen size={13} />
@@ -148,6 +270,7 @@ export const FooterBar: React.FC<FooterBarProps> = ({
             onClick={() => {
               setWordPopoverOpen((v) => !v)
               setSpellPopoverOpen(false)
+              setEncodingPopoverOpen(false)
             }}
             onDoubleClick={onCycleWordCountUnit}
           >

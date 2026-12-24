@@ -2043,4 +2043,153 @@ test.describe('Markora Desktop E2E Verification', () => {
     expect(errors).toEqual([])
     await app.close()
   })
+
+  test('Round 19: image margin & wide-edge click sensitivity, code block Ctrl+Z, Source Mode Find/Replace, tab undo preservation, and external-change badge', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'notelia-r19-e2e-'))
+    const userDataDir = path.join(tmpRoot, 'userdata')
+    const workspaceDir = path.join(tmpRoot, 'workspace')
+    const assetsDir = path.join(workspaceDir, 'assets')
+    const screenshotsDir = path.resolve(
+      process.env.MARKORA_SCREENSHOT_DIR || path.join(tmpRoot, 'screenshots')
+    )
+    fs.mkdirSync(userDataDir, { recursive: true })
+    fs.mkdirSync(assetsDir, { recursive: true })
+    fs.mkdirSync(screenshotsDir, { recursive: true })
+
+    // Create a visible 260x90 PNG image with a SPACE in its filename
+    const sampleSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="260" height="90"><rect width="260" height="90" rx="8" fill="#3b82f6"/><text x="130" y="52" font-size="18" fill="#fff" text-anchor="middle" font-family="sans-serif">Notelia Image</text></svg>`
+    const imgPath = path.join(assetsDir, 'sample image.svg')
+    fs.writeFileSync(imgPath, sampleSvg, 'utf8')
+
+    const doc1Path = path.join(workspaceDir, 'doc1.md')
+    const doc2Path = path.join(workspaceDir, 'doc2.md')
+    const doc1Content = [
+      '# Round 19 Image & Office Test',
+      '',
+      '![sample](<assets/sample image.svg>)',
+      '',
+      'FindTokenAlpha one and FindTokenAlpha two.',
+      '',
+      '```js',
+      'const value = 1',
+      '```',
+      ''
+    ].join('\n')
+    const doc2Content = '# Second Tab Document\n\nInitial second tab text.\n'
+    fs.writeFileSync(doc1Path, doc1Content, 'utf8')
+    fs.writeFileSync(doc2Path, doc2Content, 'utf8')
+
+    const app = await electron.launch({
+      args: [path.resolve(process.cwd(), 'out/main/index.js'), doc1Path],
+      env: {
+        ...process.env,
+        MARKORA_TEST_USER_DATA: userDataDir
+      }
+    })
+
+    const errors: string[] = []
+    const page = await app.firstWindow()
+    page.on('pageerror', (err) => errors.push(err.message))
+    await page.setViewportSize({ width: 1360, height: 860 })
+    await page.waitForSelector('#write .ProseMirror', { timeout: 15000 })
+
+    // 1. Image outer-margin click AND wide-edge click place caret cleanly (do NOT open edit panel),
+    //    while clicking image center opens the edit panel!
+    const imgWrap = page.locator('#write .md-image').first()
+    await expect(imgWrap).toBeVisible({ timeout: 5000 })
+    await page.waitForTimeout(250)
+    const imgEl = imgWrap.locator('img').first()
+    const imgBox = (await imgEl.boundingBox())!
+    const contentBox = (await page.locator('content').boundingBox())!
+
+    // Click far OUTER left margin (inside <content>, far outside image & paragraph) -> caret BEFORE image, panel CLOSED
+    await page.mouse.click(contentBox.x + 20, imgBox.y + imgBox.height / 2)
+    await expect(imgWrap).not.toHaveClass(/md-image-selected/)
+    await expect(imgWrap).toHaveClass(/md-image-caret-before/)
+    await page.screenshot({ path: path.join(screenshotsDir, '46-round19-image-margin-click.png') })
+
+    // Click far OUTER right margin -> caret AFTER image, panel CLOSED
+    await page.mouse.click(contentBox.x + contentBox.width - 20, imgBox.y + imgBox.height / 2)
+    await expect(imgWrap).not.toHaveClass(/md-image-selected/)
+    await expect(imgWrap).toHaveClass(/md-image-caret-after/)
+
+    // Click 16px inside LEFT edge of image (within generous ~28px strip!) -> caret BEFORE image, panel CLOSED
+    await page.mouse.click(imgBox.x + 16, imgBox.y + imgBox.height / 2)
+    await expect(imgWrap).not.toHaveClass(/md-image-selected/)
+    await expect(imgWrap).toHaveClass(/md-image-caret-before/)
+
+    // Click CENTER of image -> edit panel OPENS!
+    await page.mouse.click(imgBox.x + imgBox.width / 2, imgBox.y + imgBox.height / 2)
+    await expect(imgWrap).toHaveClass(/md-image-selected/)
+
+    // 2. Code block Ctrl+Z Undo works inside CodeMirror 6!
+    const codeContent = page.locator('#write .md-fences .cm-content').first()
+    await codeContent.click()
+    await page.keyboard.press('End')
+    await page.keyboard.type('23')
+    await expect(codeContent).toContainText('const value = 123')
+    await page.keyboard.press('Control+z')
+    await expect(codeContent).toContainText('const value = 1')
+    await expect(codeContent).not.toContainText('123')
+
+    // 3. Source Mode Find & Replace works & highlights, Esc restores editor focus!
+    await page.locator('[data-testid="source-mode-btn"]').click()
+    await page.waitForSelector('#typora-source .cm-content', { timeout: 5000 })
+    await page.keyboard.press('Control+h')
+    const findInput = page.locator('[data-testid="find-input"]')
+    const replaceInput = page.locator('[data-testid="replace-input"]')
+    await expect(findInput).toBeVisible()
+    await findInput.fill('FindTokenAlpha')
+    await expect(page.locator('[data-testid="find-match-count"]')).toHaveText('1/2')
+    await page.screenshot({ path: path.join(screenshotsDir, '47-round19-source-find-replace.png') })
+    await replaceInput.fill('ReplacedTokenBeta')
+    await page.locator('[data-testid="replace-all-btn"]').click()
+    await expect(page.locator('#typora-source .cm-content')).toContainText('ReplacedTokenBeta one and ReplacedTokenBeta two.')
+    await page.keyboard.press('Escape')
+    await expect(findInput).not.toBeVisible()
+    // Exit Source Mode
+    await page.locator('[data-testid="source-mode-btn"]').click()
+    await page.waitForSelector('#write .ProseMirror', { timeout: 5000 })
+
+    // 4. Multi-tab Undo history preservation + Ctrl+Tab cycling
+    // Type an edit in doc1 so we have an Undo entry on doc1
+    const firstPara = page.locator('#write .ProseMirror > p', { hasText: 'ReplacedTokenBeta' })
+    await firstPara.click()
+    await page.keyboard.press('End')
+    await page.keyboard.type(' UNDO_KEEP')
+    await expect(firstPara).toContainText('UNDO_KEEP')
+
+    // Click New Tab button -> type in doc2 -> Ctrl+Tab back to doc1 -> Ctrl+Z STILL undoes `UNDO_KEEP`!
+    await page.locator('[data-testid="new-tab-btn"]').click()
+    await page.waitForTimeout(150)
+    await page.locator('#write .ProseMirror').click()
+    await page.keyboard.type('TabTwoText')
+    await expect(page.locator('#write .ProseMirror')).toContainText('TabTwoText')
+    await page.keyboard.press('Control+Tab')
+    await page.waitForTimeout(200)
+    await expect(page.locator('#write .ProseMirror')).toContainText('UNDO_KEEP')
+    await page.keyboard.press('Control+z')
+    await expect(page.locator('#write .ProseMirror')).not.toContainText('UNDO_KEEP')
+
+    // 5. External disk change shows FooterBar status badge ONLY (does NOT auto-reload), clicking badge reloads!
+    await page.waitForTimeout(100)
+    const updatedDisk = '# Updated Externally\n\nExternalReloadMarker123\n'
+    const futureTime = new Date(Date.now() + 5000)
+    fs.writeFileSync(doc1Path, updatedDisk, 'utf8')
+    fs.utimesSync(doc1Path, futureTime, futureTime)
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    const badge = page.locator('[data-testid="footer-external-change-btn"]')
+    await expect(badge).toBeVisible({ timeout: 5000 })
+    // Must NOT have auto-reloaded!
+    await expect(page.locator('#write .ProseMirror')).not.toContainText('ExternalReloadMarker123')
+    await page.screenshot({ path: path.join(screenshotsDir, '48-round19-external-change-badge.png') })
+    // Manual click reloads (accept confirm dialog if dirty)
+    page.once('dialog', (d) => d.accept())
+    await badge.click()
+    await expect(page.locator('#write .ProseMirror')).toContainText('ExternalReloadMarker123')
+    await expect(badge).not.toBeVisible()
+
+    expect(errors).toEqual([])
+    await app.close()
+  })
 })

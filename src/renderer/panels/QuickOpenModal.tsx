@@ -25,19 +25,31 @@ export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
   const [items, setItems] = useState<QuickOpenItem[]>([])
   const [activeIdx, setActiveIdx] = useState(0)
   const inputRef = useRef<HTMLInputElement | null>(null)
+  const reqSeqRef = useRef(0)
+  const activeItemRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     if (!open) return
     setQuery('')
     setActiveIdx(0)
+    const seq = ++reqSeqRef.current
     setTimeout(() => inputRef.current?.focus(), 20)
-    void window.markoraApi.quickOpen.query({ folderPath, folderPaths, query: '' }).then(setItems)
+    void window.markoraApi.quickOpen.query({ folderPath, folderPaths, query: '' }).then((res) => {
+      if (seq === reqSeqRef.current) setItems(res)
+    })
   }, [open, folderPath, folderPaths])
+
+  useEffect(() => {
+    activeItemRef.current?.scrollIntoView({ block: 'nearest' })
+  }, [activeIdx, items.length])
 
   const handleQueryChange = (q: string): void => {
     setQuery(q)
     setActiveIdx(0)
-    void window.markoraApi.quickOpen.query({ folderPath, folderPaths, query: q }).then(setItems)
+    const seq = ++reqSeqRef.current
+    void window.markoraApi.quickOpen.query({ folderPath, folderPaths, query: q }).then((res) => {
+      if (seq === reqSeqRef.current) setItems(res)
+    })
   }
 
   const pickItem = (item: QuickOpenItem | undefined): void => {
@@ -60,6 +72,7 @@ export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
             value={query}
             onChange={(e) => handleQueryChange(e.target.value)}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return
               if (e.key === 'Escape') {
                 onClose()
               } else if (e.key === 'ArrowDown') {
@@ -82,6 +95,7 @@ export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
             items.map((item, idx) => (
               <div
                 key={`${item.kind}-${item.path}`}
+                ref={idx === activeIdx ? activeItemRef : undefined}
                 className={`typora-quick-open-item${idx === activeIdx ? ' active' : ''}`}
                 onMouseEnter={() => setActiveIdx(idx)}
                 onClick={() => pickItem(item)}

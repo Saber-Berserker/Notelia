@@ -173,6 +173,23 @@ export function registerIpcHandlers(services: ServiceRegistry): void {
     senderWindow(evt)?.setTitle(title || 'Notelia')
   })
 
+  ipcMain.handle('window:set-spellcheck-lang', (evt, lang: string) => {
+    const win = senderWindow(evt)
+    if (!win || win.isDestroyed()) return false
+    const sess = win.webContents.session
+    if (!lang || lang === 'disabled') {
+      sess.setSpellCheckerEnabled(false)
+      return false
+    }
+    sess.setSpellCheckerEnabled(true)
+    try {
+      sess.setSpellCheckerLanguages([lang])
+    } catch {
+      // Fallback gracefully if OS dictionary is unavailable
+    }
+    return true
+  })
+
   // === Document Domain ===
   ipcMain.handle('document:open-dialog', async (evt) => {
     const doc = await services.documents.openDialog(senderWindow(evt))

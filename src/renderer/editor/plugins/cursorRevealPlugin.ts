@@ -1172,7 +1172,7 @@ export function shouldStartLineGapDrag(
 function collectVisibleTextblockRects(view: EditorView): Array<{ left: number; right: number; top: number; bottom: number }> {
   const textblocks = Array.from(view.dom.querySelectorAll<HTMLElement>('p, h1, h2, h3, h4, h5, h6')).filter((el) => {
     if (el.classList.contains('md-image-paragraph')) return false
-    if (el.closest('.cm-editor, .md-rawblock, .md-meta-block, .md-image')) return false
+    if (el.closest('.cm-editor, .md-rawblock, .md-meta-block, .md-image, table, td, th')) return false
     const r = el.getBoundingClientRect()
     return r.height > 0 && r.width > 0
   })
