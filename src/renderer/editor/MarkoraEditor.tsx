@@ -400,7 +400,14 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
       documentPath: docPathRef.current,
       yamlRootUrl: yaml.rootUrl || null,
       onJumpToPos: (pos: number) => {
-        if (pmViewRef.current) jumpToDocPos(pmViewRef.current, pos)
+        if (pmViewRef.current) {
+          jumpToDocPos(pmViewRef.current, pos, {
+            container: contentScrollRef.current,
+            smooth: true,
+            highlight: true,
+            topOffset: 28
+          })
+        }
       },
       onUploadImage: (localPath, onDone) => {
         void window.markoraApi.images.uploadImage(localPath).then((res) => {
@@ -785,7 +792,34 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
     const idleTimer = window.setTimeout(() => prefetchCodeBlockRuntime(), 600)
 
     const container = contentScrollRef.current
+    let scrollOutlineRaf = 0
+    const updateActiveHeadingFromScroll = (): void => {
+      if (!container || !pmViewRef.current || pmMountRef.current?.offsetParent === null) return
+      if (scrollOutlineRaf) return
+      scrollOutlineRaf = window.requestAnimationFrame(() => {
+        scrollOutlineRaf = 0
+        if (!container || !pmViewRef.current) return
+        const cTop = container.getBoundingClientRect().top + 48
+        const headingEls = Array.from(pmViewRef.current.dom.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6'))
+        const maxLevel = settingsRef.current.outlineMaxLevel
+        const visibleHeadings = headingEls.filter((el) => {
+          const lvl = Number(el.tagName.slice(1))
+          return lvl >= 1 && lvl <= maxLevel
+        })
+        if (visibleHeadings.length === 0) return
+        let activeIdx = 0
+        for (let i = 0; i < visibleHeadings.length; i++) {
+          if (visibleHeadings[i].getBoundingClientRect().top <= cTop) {
+            activeIdx = i
+          } else {
+            break
+          }
+        }
+        onActiveHeadingChangeRef.current?.(activeIdx)
+      })
+    }
     const updateWysiwygCursorOffset = (): void => {
+      updateActiveHeadingFromScroll()
       if (!container || !pmViewRef.current || pmMountRef.current?.offsetParent === null) return
       try {
         const cRect = container.getBoundingClientRect()
@@ -809,6 +843,7 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
 
     return () => {
       window.clearTimeout(idleTimer)
+      if (scrollOutlineRaf) window.cancelAnimationFrame(scrollOutlineRaf)
       container?.removeEventListener('scroll', updateWysiwygCursorOffset)
       mountEl.removeEventListener('keyup', updateWysiwygCursorOffset, true)
       mountEl.removeEventListener('mouseup', updateWysiwygCursorOffset, true)
@@ -1587,27 +1622,39 @@ export const MarkoraEditor = React.forwardRef<MarkoraEditorHandle, MarkoraEditor
       executeEditorCommand(command, payload)
     },
     jumpToPos(pos: number) {
-      if (sourceHandleRef.current && pmViewRef.current) {
-        const cursor = mapProseMirrorPosToSourceCursor(pmViewRef.current.state.doc, pos, getSerializeOptions())
-        sourceHandleRef.current.setCursor(cursor)
+      if (sourceHandleRef.current) {
+        // Parse the live Source Mode buffer so edits made in Source Mode resolve accurately
+        const liveDoc = parseWithSettings(sourceHandleRef.current.getValue())
+        const safePos = Math.max(0, Math.min(pos, liveDoc.content.size))
+        const cursor = mapProseMirrorPosToSourceCursor(liveDoc, safePos, getSerializeOptions())
+        sourceHandleRef.current.setCursor(cursor, 28, true)
         sourceHandleRef.current.focus()
         return
       }
-      if (pmViewRef.current) jumpToDocPos(pmViewRef.current, pos)
+      if (pmViewRef.current) {
+        jumpToDocPos(pmViewRef.current, pos, {
+          container: contentScrollRef.current,
+          smooth: true,
+          highlight: true,
+          topOffset: 28
+        })
+      }
     },
     jumpToLine(line: number) {
       if (sourceHandleRef.current) {
-        const cm = sourceHandleRef.current.view
-        const ln = Math.max(1, Math.min(line, cm.state.doc.lines))
-        const pos = cm.state.doc.line(ln).from
-        cm.dispatch({ selection: { anchor: pos }, effects: undefined, scrollIntoView: true })
-        cm.focus()
+        sourceHandleRef.current.setCursor({ line, col: 0 }, 28, true)
+        sourceHandleRef.current.focus()
       } else if (pmViewRef.current) {
         const view = pmViewRef.current
         const md = latestMarkdownRef.current
         const parsed = parseMarkdownToDocWithLineMap(md, getParseOptions())
         const mappedPos = mapSourceCursorToProseMirrorPos(parsed.doc, parsed.spans, md, { line, col: 0 })
-        jumpToDocPos(view, Math.max(1, Math.min(mappedPos, view.state.doc.content.size)))
+        jumpToDocPos(view, Math.max(0, Math.min(mappedPos, view.state.doc.content.size)), {
+          container: contentScrollRef.current,
+          smooth: true,
+          highlight: true,
+          topOffset: 28
+        })
       }
     },
     disposeTabState(tabId: string) {

@@ -181,8 +181,11 @@ html, body { margin: 0; padding: 0; background: var(--bg-color, #ffffff); color:
 #write p.md-image-paragraph { text-align: center; }
 #write p.md-image-paragraph[data-align="left"] { text-align: left; }
 #write p.md-image-paragraph[data-align="right"] { text-align: right; }
+#write .tableWrapper, #write .table-wrapper { width: 100%; max-width: 100%; overflow-x: auto; }
 #write table { border-collapse: collapse; width: 100%; margin: 1em 0; }
-#write th, #write td { border: 1px solid #d0d7de; padding: 6px 12px; }
+#write th, #write td { border: 1px solid #d0d7de; padding: 6px 12px; overflow-wrap: anywhere; word-break: break-word; }
+#write th p, #write td p { margin: 0; overflow-wrap: anywhere; word-break: break-word; }
+#write th code, #write td code, #write th a, #write td a { overflow-wrap: anywhere; word-break: break-word; white-space: pre-wrap; }
 #write pre { background: rgba(128,128,128,0.08); padding: 12px 16px; border-radius: 6px; overflow-x: auto; }
 #write code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 0.92em; }
 #write mark { background: #fff3a3; color: inherit; padding: 1px 3px; border-radius: 2px; }

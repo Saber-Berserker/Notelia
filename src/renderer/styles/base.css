@@ -177,6 +177,19 @@ body.indent-first-line #write p {
   background: rgba(127, 127, 127, 0.12);
   padding: 1px 5px;
   border-radius: 3px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+@keyframes md-jump-flash {
+  0% { background-color: rgba(65, 131, 196, 0.24); }
+  60% { background-color: rgba(65, 131, 196, 0.14); }
+  100% { background-color: transparent; }
+}
+
+#write .md-jump-highlight {
+  border-radius: 4px;
+  animation: md-jump-flash 1.15s ease-out;
 }
 
 #write blockquote {
@@ -615,11 +628,15 @@ body.indent-first-line #write p {
   white-space: nowrap;
 }
 
-/* Tables (.md-table + visual toolbar) */
+/* Tables (.tableWrapper + visual toolbar) */
+#write .tableWrapper,
 #write .table-wrapper {
   position: relative;
-  margin: 1.2em 0;
+  width: 100%;
+  max-width: 100%;
+  margin: 1.1em 0;
   overflow-x: auto;
+  overflow-y: visible;
 }
 
 .table-floating-toolbar {
@@ -866,6 +883,24 @@ body.indent-first-line #write p {
   min-width: 72px;
   vertical-align: top;
   position: relative;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+#write th p,
+#write td p {
+  margin: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+#write th code,
+#write td code,
+#write th a,
+#write td a {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: pre-wrap;
 }
 
 #write th {

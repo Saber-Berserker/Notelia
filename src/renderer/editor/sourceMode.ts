@@ -134,7 +134,7 @@ export interface SourceEditorHandle {
   getSelectedText: () => string
   getCursor: () => SourceCursorPos
   getCursorViewportOffsetY: () => number | null
-  setCursor: (cursor: SourceCursorPos, viewportOffsetY?: number) => void
+  setCursor: (cursor: SourceCursorPos, viewportOffsetY?: number, smooth?: boolean) => void
   setDark: (isDark: boolean) => void
   setReadonly: (readonly: boolean) => void
   updateSearch: (params: SourceSearchParams) => { total: number; current: number }
@@ -250,7 +250,7 @@ export function mountSourceModeEditor(
   }
   view.scrollDOM.addEventListener('scroll', onScroll, { passive: true })
 
-  const alignPosToViewportOffsetY = (pos: number, desiredOffsetY: number): void => {
+  const alignPosToViewportOffsetY = (pos: number, desiredOffsetY: number, smooth = false): void => {
     view.requestMeasure({
       read() {
         const coords = view.coordsAtPos(pos)
@@ -261,23 +261,31 @@ export function mountSourceModeEditor(
       },
       write(targetScrollTop) {
         if (targetScrollTop !== null && Number.isFinite(targetScrollTop)) {
-          view.scrollDOM.scrollTop = targetScrollTop
+          if (smooth && typeof view.scrollDOM.scrollTo === 'function') {
+            view.scrollDOM.scrollTo({ top: targetScrollTop, behavior: 'smooth' })
+          } else {
+            view.scrollDOM.scrollTop = targetScrollTop
+          }
           refreshKnownOffsetY(view)
         }
       }
     })
   }
 
-  const applyCursor = (cursor: SourceCursorPos, viewportOffsetY?: number): void => {
+  const applyCursor = (cursor: SourceCursorPos, viewportOffsetY?: number, smooth = false): void => {
     const pos = clampSourceCursorToOffset(view.state.doc, cursor)
-    view.dispatch({
-      selection: { anchor: pos },
-      effects: EditorView.scrollIntoView(pos, { y: 'center' })
-    })
     if (typeof viewportOffsetY === 'number' && Number.isFinite(viewportOffsetY)) {
+      // Jump selection without conflicting center scroll, then align cleanly to desiredOffsetY
+      view.dispatch({
+        selection: { anchor: pos }
+      })
       lastKnownOffsetY = viewportOffsetY
-      alignPosToViewportOffsetY(pos, viewportOffsetY)
+      alignPosToViewportOffsetY(pos, viewportOffsetY, smooth)
     } else {
+      view.dispatch({
+        selection: { anchor: pos },
+        effects: EditorView.scrollIntoView(pos, { y: 'center' })
+      })
       refreshKnownOffsetY(view)
     }
   }
@@ -317,8 +325,8 @@ export function mountSourceModeEditor(
       refreshKnownOffsetY(view)
       return lastKnownOffsetY
     },
-    setCursor(cursor: SourceCursorPos, viewportOffsetY?: number) {
-      applyCursor(cursor, viewportOffsetY)
+    setCursor(cursor: SourceCursorPos, viewportOffsetY?: number, smooth?: boolean) {
+      applyCursor(cursor, viewportOffsetY, Boolean(smooth))
     },
     setDark(nextDark: boolean) {
       view.dispatch({

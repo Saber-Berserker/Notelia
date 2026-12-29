@@ -1797,6 +1797,7 @@ test.describe('Markora Desktop E2E Verification', () => {
     await page.keyboard.press('ArrowRight')
     const mathInput = mathPara.locator('.md-inline-math-edit-box input')
     await expect(mathInput).toBeVisible({ timeout: 3000 })
+    await expect(mathInput).toBeFocused({ timeout: 2000 })
     await page.keyboard.press('Escape')
     await expect(mathInput).toBeHidden()
 
@@ -2188,6 +2189,134 @@ test.describe('Markora Desktop E2E Verification', () => {
     await badge.click()
     await expect(page.locator('#write .ProseMirror')).toContainText('ExternalReloadMarker123')
     await expect(badge).not.toBeVisible()
+
+    expect(errors).toEqual([])
+    await app.close()
+  })
+
+  test('Round 20: outline smooth viewport jump with highlight (WYSIWYG + Source Mode) and table long-token wrapping + wide-table horizontal scroll', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'notelia-r20-e2e-'))
+    const userDataDir = path.join(tmpRoot, 'userdata')
+    const workspaceDir = path.join(tmpRoot, 'workspace')
+    const screenshotsDir = path.resolve(
+      process.env.MARKORA_SCREENSHOT_DIR || path.join(tmpRoot, 'screenshots')
+    )
+    fs.mkdirSync(userDataDir, { recursive: true })
+    fs.mkdirSync(workspaceDir, { recursive: true })
+    fs.mkdirSync(screenshotsDir, { recursive: true })
+
+    const spacers = Array.from({ length: 42 }, (_, i) => `第 ${i + 1} 段用于撑开文档高度以验证大纲点击后页面真正平滑滚动定位。`).join('\n\n')
+    const tailSpacers = Array.from({ length: 24 }, (_, i) => `底部留白段落 ${i + 1}，确保目标章节可平滑滚至视口顶部。`).join('\n\n')
+    const md = [
+      '# 顶部首节',
+      '',
+      '## 表格长字符串测试',
+      '',
+      '| 主机 | 登录方式与指纹 | 备注 |',
+      '| --- | --- | --- |',
+      '| prod-01 | root 远程公钥登录，指纹 `SHA256:Wzz1QED0dazU5IyiODDrDcqmBDDkJ9uefdkr/ThOyPI` | 生产环境核心节点 |',
+      '',
+      '| C1 | C2 | C3 | C4 | C5 | C6 | C7 | C8 | C9 | C10 |',
+      '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+      '| V1 | V2 | V3 | V4 | V5 | V6 | V7 | V8 | V9 | V10 |',
+      '',
+      spacers,
+      '',
+      '## 底部目标章节',
+      '',
+      '这里是文档最底部的目标章节正文。',
+      '',
+      tailSpacers,
+      ''
+    ].join('\n')
+
+    const docPath = path.join(workspaceDir, 'round20.md')
+    fs.writeFileSync(docPath, md, 'utf8')
+
+    const app = await electron.launch({
+      args: [path.resolve(process.cwd(), 'out/main/index.js'), docPath],
+      env: {
+        ...process.env,
+        MARKORA_TEST_USER_DATA: userDataDir
+      }
+    })
+
+    const errors: string[] = []
+    const page = await app.firstWindow()
+    page.on('pageerror', (err) => errors.push(err.message))
+    await page.setViewportSize({ width: 1280, height: 800 })
+    await page.waitForSelector('#write .ProseMirror', { timeout: 15000 })
+
+    // 1. Table long-token wrapping: SHA256 fingerprint stays 100% visible inside tableWrapper without expanding past viewport!
+    const firstWrapper = page.locator('#write .tableWrapper').first()
+    const firstTable = firstWrapper.locator('table')
+    await expect(firstWrapper).toBeVisible()
+    const wrapMetrics = await page.evaluate(() => {
+      const content = document.querySelector('content')!
+      const wrappers = Array.from(document.querySelectorAll<HTMLElement>('#write .tableWrapper'))
+      const w0 = wrappers[0]
+      const t0 = w0.querySelector('table')!
+      const code0 = t0.querySelector('td code')!
+      const td0 = code0.closest('td')!
+      const w1 = wrappers[1]
+      return {
+        contentRight: content.getBoundingClientRect().right,
+        w0ClientWidth: w0.clientWidth,
+        w0Right: w0.getBoundingClientRect().right,
+        t0ScrollWidth: t0.scrollWidth,
+        td0Height: td0.getBoundingClientRect().height,
+        code0Right: code0.getBoundingClientRect().right,
+        w1OverflowX: getComputedStyle(w1).overflowX,
+        w1Right: w1.getBoundingClientRect().right,
+        w1ScrollWidth: w1.scrollWidth,
+        w1ClientWidth: w1.clientWidth
+      }
+    })
+    expect(wrapMetrics.t0ScrollWidth).toBeLessThanOrEqual(wrapMetrics.w0ClientWidth + 2)
+    expect(wrapMetrics.code0Right).toBeLessThanOrEqual(wrapMetrics.w0Right + 2)
+    expect(wrapMetrics.td0Height).toBeGreaterThan(40)
+    expect(wrapMetrics.w1OverflowX).toBe('auto')
+    expect(wrapMetrics.w1Right).toBeLessThanOrEqual(wrapMetrics.contentRight + 2)
+    expect(wrapMetrics.w1ScrollWidth).toBeGreaterThanOrEqual(wrapMetrics.w1ClientWidth)
+    await page.screenshot({ path: path.join(screenshotsDir, '50-round20-table-wrap-and-scroll.png') })
+
+    // 2. Outline click in WYSIWYG mode smoothly scrolls the viewport to the target heading near the top!
+    await page.locator('[data-testid="sidebar-tab-outline"]').click()
+    await page.waitForSelector('[data-testid="outline-content"]', { timeout: 5000 })
+    const initialScrollTop = await page.evaluate(() => document.querySelector('content')!.scrollTop)
+    expect(initialScrollTop).toBe(0)
+
+    await page.locator('[data-testid="outline-content"] .outline-item', { hasText: '底部目标章节' }).click()
+    await page.waitForTimeout(900)
+    const afterJump = await page.evaluate(() => {
+      const content = document.querySelector('content')!
+      const heading = Array.from(document.querySelectorAll<HTMLElement>('#write h2')).find((el) =>
+        el.textContent?.includes('底部目标章节')
+      )!
+      return {
+        scrollTop: content.scrollTop,
+        headingTopRel: heading.getBoundingClientRect().top - content.getBoundingClientRect().top
+      }
+    })
+    expect(afterJump.scrollTop).toBeGreaterThan(300)
+    expect(afterJump.headingTopRel).toBeGreaterThanOrEqual(0)
+    expect(afterJump.headingTopRel).toBeLessThanOrEqual(100)
+    await page.screenshot({ path: path.join(screenshotsDir, '49-round20-outline-jump.png') })
+
+    // Clicking the top heading scrolls smoothly back near top
+    await page.locator('[data-testid="outline-content"] .outline-item', { hasText: '顶部首节' }).click()
+    await page.waitForTimeout(800)
+    const backTop = await page.evaluate(() => document.querySelector('content')!.scrollTop)
+    expect(backTop).toBeLessThan(80)
+
+    // 3. Outline click in Source Mode also scrolls .cm-scroller to the target heading line!
+    await page.locator('[data-testid="source-mode-btn"]').click()
+    await page.waitForSelector('#typora-source .cm-scroller', { timeout: 5000 })
+    await page.waitForTimeout(150)
+    await page.locator('[data-testid="outline-content"] .outline-item', { hasText: '底部目标章节' }).click()
+    await page.waitForTimeout(800)
+    const srcScrollTop = await page.evaluate(() => document.querySelector('#typora-source .cm-scroller')!.scrollTop)
+    expect(srcScrollTop).toBeGreaterThan(100)
 
     expect(errors).toEqual([])
     await app.close()

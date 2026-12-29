@@ -1,3 +1,5 @@
+import fs from 'node:fs'
+import path from 'node:path'
 import { describe, it, expect } from 'vitest'
 import { AllSelection, EditorState, NodeSelection, TextSelection } from 'prosemirror-state'
 import { DecorationSet } from 'prosemirror-view'
@@ -48,6 +50,7 @@ import {
 } from '@renderer/editor/plugins/editorErgonomics'
 import {
   clearAllInlineFormat,
+  computeOutlineScrollTop,
   deleteCurrentBlockCommand,
   findWordRangeAtPos,
   getActiveTableInfo,
@@ -1938,5 +1941,22 @@ describe('Round 18 Typora Table Auto-Complete, Resize, Alignment Toggle & Drag R
     expect(checkInput('中文', "'")).toBe(false)
     // ASCII space before `(` still auto-pairs cleanly
     expect(checkInput('hello ', '(')).toBe(true)
+  })
+
+  it('Round 20: computes clamped outline scroll targets and styles .tableWrapper wrapping/scrolling', () => {
+    // 1. computeOutlineScrollTop
+    expect(computeOutlineScrollTop(0, 100, 1500, 28)).toBe(1372)
+    expect(computeOutlineScrollTop(800, 100, 400, 28)).toBe(1072)
+    // Clamps cleanly to 0 when heading is already near top
+    expect(computeOutlineScrollTop(0, 100, 110, 28)).toBe(0)
+    expect(computeOutlineScrollTop(50, 100, 40, 28)).toBe(0)
+
+    // 2. base.css rules cover ProseMirror's camelCase .tableWrapper and cell/code wrapping
+    const baseCss = fs.readFileSync(path.resolve(process.cwd(), 'src/renderer/styles/base.css'), 'utf8')
+    expect(baseCss).toContain('#write .tableWrapper')
+    expect(baseCss).toMatch(/\.tableWrapper[\s\S]*?overflow-x:\s*auto/)
+    expect(baseCss).toMatch(/#write th,\s*#write td[\s\S]*?overflow-wrap:\s*anywhere/)
+    expect(baseCss).toMatch(/#write td code[\s\S]*?overflow-wrap:\s*anywhere/)
+    expect(baseCss).toContain('#write .md-jump-highlight')
   })
 })

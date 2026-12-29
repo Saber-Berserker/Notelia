@@ -1335,11 +1335,116 @@ export function outdentList(): CommandFn {
     liftListItem(markoraSchema.nodes.task_item)(state, dispatch)
 }
 
-export function jumpToDocPos(view: EditorView, pos: number): void {
-  const safePos = Math.max(1, Math.min(pos + 1, view.state.doc.content.size - 1))
-  const tr = view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(safePos))).scrollIntoView()
-  view.dispatch(tr)
-  view.focus()
+export interface JumpToDocPosOptions {
+  container?: HTMLElement | null
+  smooth?: boolean
+  highlight?: boolean
+  topOffset?: number
+}
+
+const jumpHighlightTimers = new WeakMap<HTMLElement, number>()
+
+/**
+ * Pure helper computing the clamped scrollTop needed to position a target block
+ * `topOffset` pixels below the top of the scrollable editor viewport.
+ */
+export function computeOutlineScrollTop(
+  currentScrollTop: number,
+  containerTop: number,
+  targetTop: number,
+  topOffset = 28
+): number {
+  return Math.max(0, currentScrollTop + (targetTop - containerTop) - topOffset)
+}
+
+function resolveJumpTargetElement(view: EditorView, blockPos: number, caretPos: number): HTMLElement | null {
+  try {
+    const directDom = view.nodeDOM(blockPos)
+    if (directDom instanceof HTMLElement) return directDom
+  } catch {
+    // fall through to domAtPos lookup
+  }
+  try {
+    const domInfo = view.domAtPos(caretPos)
+    const startEl = domInfo.node instanceof HTMLElement ? domInfo.node : domInfo.node.parentElement
+    const blockEl = startEl?.closest('h1, h2, h3, h4, h5, h6, p, li, pre, table, blockquote') as HTMLElement | null
+    if (blockEl && view.dom.contains(blockEl)) return blockEl
+  } catch {
+    // ignore DOM lookup errors
+  }
+  return null
+}
+
+function triggerJumpHighlight(el: HTMLElement): void {
+  const prevTimer = jumpHighlightTimers.get(el)
+  if (prevTimer !== undefined) {
+    window.clearTimeout(prevTimer)
+  }
+  el.classList.remove('md-jump-highlight')
+  // Force reflow so rapid repeated clicks on the same heading replay the soft flash cleanly
+  void el.offsetWidth
+  el.classList.add('md-jump-highlight')
+  const timer = window.setTimeout(() => {
+    el.classList.remove('md-jump-highlight')
+    jumpHighlightTimers.delete(el)
+  }, 1200)
+  jumpHighlightTimers.set(el, timer)
+}
+
+export function jumpToDocPos(view: EditorView, pos: number, opts?: JumpToDocPosOptions): void {
+  const docSize = view.state.doc.content.size
+  if (docSize <= 0) return
+  const clampedPos = Math.max(0, Math.min(pos, docSize))
+  const nodeAtPos = view.state.doc.nodeAt(clampedPos)
+  const caretPos =
+    nodeAtPos && nodeAtPos.isTextblock
+      ? Math.max(1, Math.min(clampedPos + 1, docSize))
+      : Math.max(1, Math.min(clampedPos + (nodeAtPos ? 1 : 0), Math.max(1, docSize - 1)))
+
+  const scrollContainer = opts?.container ?? (view.dom.closest('content') as HTMLElement | null)
+  const targetSel = TextSelection.near(view.state.doc.resolve(Math.min(caretPos, docSize)))
+  // Focus WITHOUT native browser scroll jump so our smooth top-aligned scroll isn't overridden
+  try {
+    ;(view.dom as HTMLElement).focus({ preventScroll: true })
+  } catch {
+    view.focus()
+  }
+  view.dispatch(view.state.tr.setSelection(targetSel))
+
+  const headPos = view.state.selection.head
+  const targetEl = resolveJumpTargetElement(view, clampedPos, headPos)
+  if (scrollContainer) {
+    const cRect = scrollContainer.getBoundingClientRect()
+    let targetTop: number | null = null
+    if (targetEl) {
+      targetTop = targetEl.getBoundingClientRect().top
+    } else {
+      try {
+        targetTop = view.coordsAtPos(headPos).top
+      } catch {
+        targetTop = null
+      }
+    }
+    if (targetTop !== null && Number.isFinite(targetTop)) {
+      const nextTop = computeOutlineScrollTop(
+        scrollContainer.scrollTop,
+        cRect.top,
+        targetTop,
+        opts?.topOffset ?? 28
+      )
+      if (typeof scrollContainer.scrollTo === 'function') {
+        scrollContainer.scrollTo({ top: nextTop, behavior: opts?.smooth ? 'smooth' : 'auto' })
+      } else {
+        scrollContainer.scrollTop = nextTop
+      }
+    }
+  } else {
+    view.dispatch(view.state.tr.scrollIntoView())
+  }
+
+  if (opts?.highlight && targetEl) {
+    triggerJumpHighlight(targetEl)
+  }
 }
 
 export const tableCommands = {
